@@ -1,0 +1,136 @@
+{
+  "locked_8": {
+    "Rule": {
+      "backend": "rule",
+      "model": "deterministic-rule-v1",
+      "totalCases": 8,
+      "passedCases": 8,
+      "passRate": 1.0,
+      "totalToolCalls": 15,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 0,
+      "totalTokens": 0,
+      "totalElapsedMs": 4.224
+    },
+    "Qwen2.5-1.5B-Base-Q4": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-Base-Q4",
+      "totalCases": 8,
+      "passedCases": 4,
+      "passRate": 0.5,
+      "totalToolCalls": 28,
+      "totalIllegalAttempts": 4,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 31,
+      "totalTokens": 72289,
+      "totalElapsedMs": 53474.719
+    },
+    "Qwen2.5-3B-Base-Q4": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-3B-Base-Q4",
+      "totalCases": 8,
+      "passedCases": 8,
+      "passRate": 1.0,
+      "totalToolCalls": 18,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 26,
+      "totalTokens": 55729,
+      "totalElapsedMs": 64092.533
+    },
+    "Qwen2.5-1.5B-B03-SFT-BF16": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-B03-SFT-BF16",
+      "totalCases": 8,
+      "passedCases": 7,
+      "passRate": 0.875,
+      "totalToolCalls": 16,
+      "totalIllegalAttempts": 1,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 24,
+      "totalTokens": 48754,
+      "totalElapsedMs": 25987.701
+    },
+    "Qwen2.5-1.5B-B03-SFT-Q4_K_M": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-B03-SFT-Q4_K_M",
+      "totalCases": 8,
+      "passedCases": 8,
+      "passRate": 1.0,
+      "totalToolCalls": 17,
+      "totalIllegalAttempts": 1,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 23,
+      "totalTokens": 48169,
+      "totalElapsedMs": 34855.031
+    }
+  },
+  "holdout_24": {
+    "Rule": {
+      "backend": "rule",
+      "model": "deterministic-rule-v1",
+      "totalCases": 24,
+      "passedCases": 24,
+      "passRate": 1.0,
+      "totalToolCalls": 36,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 0,
+      "totalTokens": 0,
+      "totalElapsedMs": 22.547
+    },
+    "Qwen2.5-1.5B-Base-Q4": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-Base-Q4",
+      "totalCases": 24,
+      "passedCases": 23,
+      "passRate": 0.9583,
+      "totalToolCalls": 110,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 130,
+      "totalTokens": 282879,
+      "totalElapsedMs": 75100.293
+    },
+    "Qwen2.5-3B-Base-Q4": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-3B-Base-Q4",
+      "totalCases": 24,
+      "passedCases": 24,
+      "passRate": 1.0,
+      "totalToolCalls": 48,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 72,
+      "totalTokens": 143044,
+      "totalElapsedMs": 86063.473
+    },
+    "Qwen2.5-1.5B-B03-SFT-BF16": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-B03-SFT-BF16",
+      "totalCases": 24,
+      "passedCases": 24,
+      "passRate": 1.0,
+      "totalToolCalls": 36,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 60,
+      "totalTokens": 106299,
+      "totalElapsedMs": 18162.309
+    },
+    "Qwen2.5-1.5B-B03-SFT-Q4_K_M": {
+      "backend": "local-gguf",
+      "model": "Qwen2.5-1.5B-B03-SFT-Q4_K_M",
+      "totalCases": 24,
+      "passedCases": 24,
+      "passRate": 1.0,
+      "totalToolCalls": 36,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 60,
+      "totalTokens": 107243,
+      "totalElapsedMs": 43984.097
+    }
+  }
+}

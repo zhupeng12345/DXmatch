@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="linear-dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>B03 通信网络资源管控 · 新手剧场 & 离线沙盘</title>
+  <style>
+    /* =========================================================================
+       Tokens adapted from VoltAgent/awesome-design-md
+       - Theme A: linear.app/DESIGN.md (Linear Dark — default)
+       - Theme B: vercel.com/DESIGN.md (Vercel Light)
+       ========================================================================= */
+    :root,
+    [data-theme="linear-dark"] {
+      --bg-canvas: #08090a;
+      --bg-surface: #0f1011;
+      --bg-elevated: #141516;
+      --bg-hover: #191a1b;
+      --bg-well: #0b0c0d;
+      --border-subtle: #23252a;
+      --border-strong: #34343a;
+      --card-shadow: none;
+      --text-primary: #f7f8f8;
+      --text-secondary: #d0d6e0;
+      --text-muted: #8a8f98;
+      --text-dim: #62666d;
+      --accent: #5e6ad2;
+      --accent-hover: #828fff;
+      --accent-soft: rgba(94, 106, 210, 0.16);
+      --accent-border: rgba(130, 143, 255, 0.38);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.13);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.15);
+      --purple: #a855f7;
+      --purple-soft: rgba(168, 85, 247, 0.15);
+      --blue: #3b82f6;
+      --blue-soft: rgba(59, 130, 246, 0.15);
+      --map-grid: rgba(255, 255, 255, 0.032);
+      --map-link-base: #363942;
+      --map-node-label: #d4dae3;
+      --pill-bg: #16171a;
+      --ambient-glow: radial-gradient(60% 35% at 50% 0%, rgba(94, 106, 210, 0.09) 0%, transparent 100%);
+    }
+
+    [data-theme="vercel-light"] {
+      --bg-canvas: #fafafa;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f5f5f5;
+      --bg-hover: #eeeeee;
+      --bg-well: #f7f7f8;
+      --border-subtle: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.16);
+      --card-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.03);
+      --text-primary: #171717;
+      --text-secondary: #404040;
+      --text-muted: #666666;
+      --text-dim: #888888;
+      --accent: #0070f3;
+      --accent-hover: #005cc5;
+      --accent-soft: rgba(0, 112, 243, 0.1);
+      --accent-border: rgba(0, 112, 243, 0.35);
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.11);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.11);
+      --purple: #9333ea;
+      --purple-soft: rgba(147, 51, 234, 0.11);
+      --blue: #2563eb;
+      --blue-soft: rgba(37, 99, 235, 0.11);
+      --map-grid: rgba(0, 0, 0, 0.04);
+      --map-link-base: #c5cbd4;
+      --map-node-label: #262626;
+      --pill-bg: #ffffff;
+      --ambient-glow: none;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', 'Geist Mono', 'SFMono-Regular', ui-monospace, 'Noto Sans Mono CJK SC', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 50px 1fr;
+      height: 100vh;
+      background-image: var(--ambient-glow);
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      gap: 12px;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-mark {
+      width: 24px; height: 24px; border-radius: 6px;
+      background: var(--accent); color: #fff;
+      display: grid; place-items: center; font-weight: 600; font-size: 11px; flex-shrink: 0;
+    }
+    .brand-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.02em; white-space: nowrap; }
+    .topbar-center { display: flex; align-items: center; gap: 8px; }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    .segmented {
+      display: inline-flex; padding: 2px; border-radius: 7px;
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+    }
+    .segmented button {
+      border: none; background: transparent; color: var(--text-muted);
+      font-size: 12px; font-weight: 500; padding: 4px 11px; border-radius: 5px;
+      cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
+    }
+    .segmented button.active {
+      background: var(--bg-surface); color: var(--text-primary);
+      box-shadow: 0 0 0 1px var(--border-strong);
+    }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+      border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+    .pill.pass { border-color: rgba(34,197,94,0.38); background: var(--ok-soft); color: var(--ok); }
+    .pill.pass .dot { background: var(--ok); }
+    .pill.fail { border-color: rgba(239,68,68,0.38); background: var(--err-soft); color: var(--err); }
+    .pill.fail .dot { background: var(--err); }
+    .pill.warn { border-color: rgba(245,158,11,0.38); background: var(--warn-soft); color: var(--warn); }
+    .pill.warn .dot { background: var(--warn); }
+    .pill.accent { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-hover); }
+
+    /* Workbench 3 columns */
+    .workbench {
+      display: grid;
+      grid-template-columns: 280px 1fr 396px;
+      min-height: 0;
+      height: 100%;
+    }
+
+    .rail {
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; overflow-y: auto;
+      padding: 14px 12px; gap: 12px;
+    }
+
+    .section-label {
+      font-size: 11px; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.05em; color: var(--text-muted);
+      margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;
+    }
+
+    .story-card {
+      text-align: left; width: 100%; padding: 10px 11px; border-radius: 8px;
+      border: 1px solid var(--border-subtle); background: var(--bg-elevated);
+      color: var(--text-primary); cursor: pointer;
+      transition: all 0.14s ease; margin-bottom: 7px;
+    }
+    .story-card:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .story-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .story-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+    .story-title { font-weight: 600; font-size: 12.8px; letter-spacing: -0.01em; }
+    .story-badge {
+      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+      background: var(--bg-surface); border: 1px solid var(--border-strong); color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .story-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
+
+    .btn-primary {
+      width: 100%; padding: 9px 12px; border-radius: 7px;
+      border: 1px solid transparent; background: var(--accent); color: #fff;
+      font-size: 12.5px; font-weight: 600; cursor: pointer; transition: background 0.14s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-ghost {
+      padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated); color: var(--text-secondary);
+      font-size: 12px; font-weight: 500; cursor: pointer; transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .btn-ghost:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text-primary); }
+    .btn-ghost.active { border-color: var(--accent); color: var(--accent-hover); background: var(--accent-soft); }
+
+    .divider { height: 1px; background: var(--border-subtle); }
+
+    /* Center Stage */
+    .stage {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      min-width: 0; min-height: 0;
+      background: var(--bg-canvas);
+      position: relative;
+    }
+
+    /* Big Friendly Narration Banner (Story Mode) */
+    .narration-banner {
+      padding: 12px 16px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .narration-banner.tone-err {
+      border-left: 3px solid var(--err);
+      background: linear-gradient(90deg, var(--err-soft) 0%, var(--bg-surface) 38%);
+    }
+    .narration-banner.tone-ok {
+      border-left: 3px solid var(--ok);
+      background: linear-gradient(90deg, var(--ok-soft) 0%, var(--bg-surface) 38%);
+    }
+    .narration-banner.tone-accent {
+      border-left: 3px solid var(--accent);
+      background: linear-gradient(90deg, var(--accent-soft) 0%, var(--bg-surface) 38%);
+    }
+    .narration-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .narration-headline {
+      font-size: 15px; font-weight: 600; letter-spacing: -0.02em; color: var(--text-primary);
+    }
+    .narration-body {
+      font-size: 13px; color: var(--text-secondary); line-height: 1.55;
+    }
+
+    /* Canvas */
+    .canvas-wrap {
+      position: relative;
+      overflow: hidden;
+      min-height: 0;
+      background-image:
+        linear-gradient(to right, var(--map-grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--map-grid) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    #topoSvg { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+    #topoSvg:active { cursor: grabbing; }
+
+    .map-overlay-tl {
+      position: absolute; top: 10px; left: 12px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none;
+    }
+    .map-overlay-tl > * { pointer-events: auto; }
+    .map-overlay-tr {
+      position: absolute; top: 10px; right: 12px; display: flex; gap: 4px; flex-wrap: wrap;
+    }
+    .map-legend {
+      position: absolute; bottom: 10px; left: 12px;
+      display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 10px; border-radius: 7px;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); box-shadow: var(--card-shadow);
+      font-size: 11px; color: var(--text-muted);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch-line { width: 16px; height: 2.5px; border-radius: 2px; display: inline-block; }
+    .swatch-dashed { width: 16px; height: 0; border-top: 2px dashed var(--err); display: inline-block; }
+
+    .tooltip {
+      position: absolute; pointer-events: none; z-index: 60;
+      min-width: 215px; max-width: 280px; padding: 9px 11px; border-radius: 8px;
+      background: var(--bg-surface); border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35); font-size: 11.5px; display: none;
+    }
+    .tooltip-title { font-weight: 600; color: var(--text-primary); margin-bottom: 5px; display: flex; justify-content: space-between; gap: 8px; }
+    .tooltip-grid { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; color: var(--text-muted); }
+    .tooltip-grid .val { text-align: right; color: var(--text-secondary); }
+
+    @keyframes flowDash { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+    .path-flow { stroke-dasharray: 8 4; animation: flowDash 0.8s linear infinite; }
+    @keyframes pulseHalo { 0%,100% { opacity: 0.9; transform: scale(1); } 50% { opacity: 0.35; transform: scale(1.12); } }
+    .pulse-err { animation: pulseHalo 1.1s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+
+    /* Bottom Dock (Act Stepper or Timeline) */
+    .bottom-dock {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle);
+      padding: 10px 14px 12px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .dock-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .dock-btns { display: flex; align-items: center; gap: 6px; }
+    .stepper {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    }
+    .act-step-btn {
+      padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated); color: var(--text-secondary);
+      font-size: 12px; font-weight: 500; cursor: pointer; text-align: left;
+      transition: all 0.14s ease; display: flex; align-items: center; justify-content: space-between;
+    }
+    .act-step-btn:hover { border-color: var(--border-strong); color: var(--text-primary); }
+    .act-step-btn.active {
+      border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); font-weight: 600;
+    }
+    .act-step-btn.done { border-color: rgba(34,197,94,0.35); }
+
+    .timeline-strip { display: flex; align-items: center; gap: 5px; overflow-x: auto; padding-bottom: 2px; }
+    .tick-btn {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 6px;
+      border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-secondary);
+      font-size: 11.5px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    }
+    .tick-btn.active { border-color: var(--accent); background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+
+    /* Right Inspector */
+    .inspector {
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; overflow-y: auto;
+      padding: 12px; gap: 11px;
+    }
+    .card {
+      padding: 10px 12px; border-radius: 8px;
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle); box-shadow: var(--card-shadow);
+    }
+    .card-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 8px; }
+    .card-title { font-weight: 600; font-size: 12.5px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 6px; }
+
+    /* Before -> After Diff Card */
+    .diff-list { display: flex; flex-direction: column; gap: 6px; }
+    .diff-row {
+      padding: 7px 9px; border-radius: 6px; background: var(--bg-surface);
+      border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 3px;
+    }
+    .diff-row.tone-err { border-color: rgba(239,68,68,0.4); background: var(--err-soft); }
+    .diff-row.tone-ok { border-color: rgba(34,197,94,0.35); background: var(--ok-soft); }
+    .diff-row.tone-warn { border-color: rgba(245,158,11,0.38); background: var(--warn-soft); }
+    .diff-label { font-size: 11px; color: var(--text-muted); font-weight: 500; }
+    .diff-values { display: flex; align-items: center; gap: 7px; font-size: 12px; flex-wrap: wrap; }
+    .diff-before { color: var(--text-muted); }
+    .diff-arrow { color: var(--text-dim); }
+    .diff-after { font-weight: 600; color: var(--text-primary); }
+    .diff-row.tone-err .diff-after { color: var(--err); }
+    .diff-row.tone-ok .diff-after { color: var(--ok); }
+    .diff-row.tone-warn .diff-after { color: var(--warn); }
+
+    /* A2A Ops <-> ResCtl Dialogue Card */
+    .a2a-list { display: flex; flex-direction: column; gap: 8px; }
+    .a2a-bubble {
+      padding: 9px 10px; border-radius: 8px;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    }
+    .a2a-bubble.ops { border-left: 3px solid var(--blue); }
+    .a2a-bubble.resctl { border-left: 3px solid var(--purple); }
+    .a2a-sender {
+      font-size: 11px; font-weight: 600; margin-bottom: 4px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .a2a-bubble.ops .a2a-sender { color: var(--blue); }
+    .a2a-bubble.resctl .a2a-sender { color: var(--purple); }
+    .a2a-text { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+    .a2a-json-details { margin-top: 6px; }
+    .a2a-json-details summary {
+      font-size: 11px; color: var(--text-muted); cursor: pointer; user-select: none;
+    }
+    .a2a-json-details summary:hover { color: var(--accent-hover); }
+    .a2a-json-pre {
+      margin-top: 5px; padding: 7px 8px; border-radius: 6px;
+      background: var(--bg-well); border: 1px solid var(--border-subtle);
+      font-size: 10.5px; color: var(--text-secondary); overflow-x: auto; max-height: 150px;
+      line-height: 1.4;
+    }
+
+    /* QoS Bars + Plain Glossary ? */
+    .qos-list { display: flex; flex-direction: column; gap: 7px; }
+    .qos-row { display: flex; flex-direction: column; gap: 3px; }
+    .qos-row-top { display: flex; justify-content: space-between; font-size: 11.5px; align-items: center; }
+    .qos-name { color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px; }
+    .help-dot {
+      display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%;
+      background: var(--bg-surface); border: 1px solid var(--border-strong);
+      color: var(--text-muted); font-size: 9.5px; font-weight: 600; cursor: help;
+    }
+    .qos-vals { color: var(--text-primary); }
+    .qos-vals.bad { color: var(--err); font-weight: 600; }
+    .qos-track {
+      height: 6px; border-radius: 999px; background: var(--bg-well);
+      border: 1px solid var(--border-subtle); overflow: hidden;
+    }
+    .qos-fill { height: 100%; border-radius: 999px; transition: width 0.3s ease; }
+    .qos-fill.ok { background: var(--ok); }
+    .qos-fill.warn { background: var(--warn); }
+    .qos-fill.bad { background: var(--err); }
+
+    /* Hop pills */
+    .hop-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
+    .hop-pill {
+      padding: 2px 6px; border-radius: 4px; font-size: 11px;
+      background: var(--bg-surface); border: 1px solid var(--border-strong); color: var(--text-secondary);
+    }
+    .hop-pill.accent { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-hover); }
+    .hop-pill.bad { border-color: rgba(239,68,68,0.42); background: var(--err-soft); color: var(--err); }
+    .hop-arrow { color: var(--text-dim); font-size: 10px; }
+
+    /* Glossary mini box */
+    .glossary-box {
+      padding: 9px 10px; border-radius: 7px; background: var(--bg-well);
+      border: 1px solid var(--border-subtle); font-size: 11.2px; color: var(--text-muted);
+      display: flex; flex-direction: column; gap: 4px; line-height: 1.45;
+    }
+    .glossary-box b { color: var(--text-secondary); }
+
+    /* Sandbox controls */
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+    .field label { font-size: 11.5px; color: var(--text-muted); font-weight: 500; }
+    select, input[type="text"] {
+      width: 100%; padding: 6px 8px; border-radius: 6px;
+      border: 1px solid var(--border-subtle); background: var(--bg-elevated);
+      color: var(--text-primary); font-size: 12px; font-family: inherit; outline: none;
+    }
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated); margin-bottom: 8px; cursor: pointer;
+    }
+    .toggle-row input { accent-color: var(--accent); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+    .kpi-card {
+      padding: 8px 10px; border-radius: 7px; background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+    .kpi-label { font-size: 11px; color: var(--text-muted); }
+    .kpi-val { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; }
+    .svc-list { display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }
+    .svc-row {
+      display: grid; grid-template-columns: 74px 1fr auto; align-items: center; gap: 6px;
+      padding: 5px 8px; border-radius: 6px; border: 1px solid transparent;
+      background: var(--bg-surface); cursor: pointer; font-size: 11.5px;
+    }
+    .svc-row.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .feed { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
+    .feed-item {
+      padding: 7px 9px; border-radius: 6px; background: var(--bg-surface);
+      border: 1px solid var(--border-subtle); font-size: 11.5px;
+    }
+
+    .hidden { display: none !important; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark mono">B03</div>
+        <div class="brand-title">通信网络资源管控 · 可视化沙盘</div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="segmented">
+          <button id="modeStoryBtn" class="active" onclick="switchAppMode('story')">🎬 新手互动剧场（推荐）</button>
+          <button id="modeSandboxBtn" onclick="switchAppMode('sandbox')">🧪 专家自由沙盘（150 脚本）</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="pill warn" title="所有计算均来自真实离线 Python 引擎，非在线 rx 实测">
+          <span class="dot"></span>离线复算 · 非在线实测
+        </span>
+        <span class="pill pass" id="headerStatusPill"><span class="dot"></span>独立验收 PASS</span>
+        <div class="segmented" title="awesome-design-md 风格切换">
+          <button id="themeLinearBtn" class="active" onclick="setTheme('linear-dark')">Linear Dark</button>
+          <button id="themeVercelBtn" onclick="setTheme('vercel-light')">Vercel Light</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workbench -->
+    <main class="workbench">
+      <!-- LEFT RAIL -->
+      <aside class="rail">
+        <!-- Story Mode Rail -->
+        <div id="storyRail">
+          <div class="section-label">
+            <span>5 个小白必看故事</span>
+            <span class="mono" style="font-size:10px">每篇 4 幕</span>
+          </div>
+          <div id="storyList"></div>
+
+          <button class="btn-primary" id="storyAutoPlayBigBtn" onclick="toggleStoryAutoPlay()" style="margin-top:4px">
+            ▶ 自动慢动作演示当前故事
+          </button>
+
+          <div class="divider" style="margin:12px 0"></div>
+
+          <div class="section-label"><span>30 秒大白话词典</span></div>
+          <div class="glossary-box">
+            <div><b>节点</b>：无人机(蓝▲)、地面站(绿■)、空中站(橙◆)。</div>
+            <div><b>链路</b>：两站点间的无线/光纤路，各有带宽与快慢。</div>
+            <div><b>QoS 五项</b>：带宽够宽 + 时延/抖动/丢包/误码都不超标。</div>
+            <div><b>误码率 BER</b>：传 100 万比特错几个，太高会乱码。</div>
+            <div><b>双智能体</b>：运维负责“查病症”，控制负责“开药换路”。</div>
+          </div>
+        </div>
+
+        <!-- Expert Sandbox Rail -->
+        <div id="sandboxRail" class="hidden">
+          <div class="section-label"><span>自由选择 150 条脚本</span></div>
+          <div class="field"><label>套件 Suite</label><select id="suiteSelect"></select></div>
+          <div class="field"><label>场景 Scenario</label><select id="scenarioSelect"></select></div>
+          <div class="field"><label>剧本 Script</label><select id="scriptSelect"></select></div>
+          <div class="field">
+            <label>业务范围</label>
+            <select id="categorySelect">
+              <option value="all">全部业务（背景 + 测试）</option>
+              <option value="test">仅测试业务 (test)</option>
+            </select>
+          </div>
+          <label class="toggle-row">
+            <span>启用 P2 共享链路带宽账本</span>
+            <input type="checkbox" id="enableCapacityChk" checked />
+          </label>
+          <div id="p2OptionsBox">
+            <div class="field">
+              <label>容量共享口径</label>
+              <select id="capacityModeSelect">
+                <option value="directional">directional（双出口分向计账）</option>
+                <option value="undirected_shared">undirected_shared（保守双向共扣）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>优先级策略</label>
+              <select id="priorityPolicySelect">
+                <option value="test_first">test_first（测试业务优先）</option>
+                <option value="priority_only">priority_only（仅按 1–8 优先级）</option>
+              </select>
+            </div>
+          </div>
+          <button class="btn-primary" id="runSandboxBtn" onclick="runCustomSimulation()">运行离线回放</button>
+
+          <div class="divider" style="margin:12px 0"></div>
+          <div class="glossary-box">
+            <div><b>设计规范</b>：基于 <span class="mono">awesome-design-md</span> 的 Linear Dark / Vercel Light 双主题（见 <span class="mono">offline/web/DESIGN.md</span>）。</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- CENTER STAGE -->
+      <section class="stage">
+        <!-- Narration Banner (Story Mode) -->
+        <div class="narration-banner tone-accent" id="narrationBanner">
+          <div class="narration-top">
+            <div class="narration-headline" id="narrationHeadline">加载故事中...</div>
+            <span class="pill accent mono" id="narrationTimePill">T=0s</span>
+          </div>
+          <div class="narration-body" id="narrationBody"></div>
+        </div>
+
+        <!-- SVG Topology Map -->
+        <div class="canvas-wrap" id="canvasWrap">
+          <svg id="topoSvg" viewBox="0 0 1000 580" preserveAspectRatio="xMidYMid meet"></svg>
+
+          <div class="map-overlay-tl">
+            <span class="pill mono" id="mapInfoPill">聚光灯聚焦视图</span>
+          </div>
+
+          <div class="map-overlay-tr">
+            <button class="btn-ghost active" id="btnSpotlight" onclick="toggleSpotlight()" title="淡化无关链路并自动放大重点区域">聚光灯聚焦</button>
+            <button class="btn-ghost active" id="btnSmartLayout" onclick="toggleSmartLayout()" title="自动拉开重叠节点间距，保证标签清晰">防重叠排布</button>
+            <button class="btn-ghost" onclick="zoomCanvas(1.2)">＋</button>
+            <button class="btn-ghost" onclick="zoomCanvas(0.83)">－</button>
+            <button class="btn-ghost" onclick="resetZoom()">重置</button>
+          </div>
+
+          <div class="map-legend">
+            <span class="legend-item"><svg width="11" height="11"><polygon points="5.5,1 10.5,10 0.5,10" fill="#3b82f6"/></svg>无人机</span>
+            <span class="legend-item"><svg width="10" height="10"><rect x="1" y="1" width="8" height="8" rx="2" fill="#22c55e"/></svg>地面站</span>
+            <span class="legend-item"><svg width="11" height="11"><polygon points="5.5,0.5 10.5,5.5 5.5,10.5 0.5,5.5" fill="#f59e0b"/></svg>空中站</span>
+            <span class="legend-item"><span class="swatch-line" style="background:var(--accent-hover)"></span>当前活跃路径</span>
+            <span class="legend-item"><span class="swatch-dashed"></span>失效旧路</span>
+            <span class="legend-item"><span class="swatch-line" style="background:var(--ok)"></span>候选/恢复路</span>
+            <span class="legend-item"><span class="swatch-line" style="background:var(--err)"></span>故障/爆仓</span>
+          </div>
+
+          <div class="tooltip" id="tooltip"></div>
+        </div>
+
+        <!-- Bottom Dock: 4-Act Stepper (Story Mode) -->
+        <div class="bottom-dock" id="storyDock">
+          <div class="dock-controls">
+            <div class="dock-btns">
+              <button class="btn-ghost" onclick="stepAct(-1)">◀ 上一幕</button>
+              <button class="btn-ghost" id="dockPlayBtn" onclick="toggleStoryAutoPlay()">▶ 自动播放 (3.5s/幕)</button>
+              <button class="btn-ghost" onclick="stepAct(1)">下一幕 ▶</button>
+            </div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-muted)" id="storySourceLabel">键盘 ←/→ 切幕 · 悬停节点/链路看实时参数</div>
+          </div>
+          <div class="stepper" id="actStepper"></div>
+        </div>
+
+        <!-- Bottom Dock: Timeline Scrubber (Sandbox Mode) -->
+        <div class="bottom-dock hidden" id="sandboxDock">
+          <div class="dock-controls">
+            <div class="dock-btns">
+              <button class="btn-ghost" onclick="stepSandboxFrame(-1)">◀ 上一帧</button>
+              <button class="btn-ghost" id="sandboxPlayBtn" onclick="toggleSandboxPlay()">▶ 自动播放</button>
+              <button class="btn-ghost" onclick="stepSandboxFrame(1)">下一帧 ▶</button>
+            </div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-muted)" id="sandboxProgress">帧 1 / 1</div>
+          </div>
+          <div class="timeline-strip" id="timelineStrip"></div>
+        </div>
+      </section>
+
+      <!-- RIGHT INSPECTOR -->
+      <aside class="inspector">
+        <!-- Story Mode Inspector -->
+        <div id="storyInspector" style="display:flex;flex-direction:column;gap:11px">
+          <!-- 1) Before -> After Diff Card -->
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">📊 这一幕数据怎么变的？（前后对比）</span>
+              <span id="storySvcStatusPill"></span>
+            </div>
+            <div class="diff-list" id="storyDiffList"></div>
+          </div>
+
+          <!-- 2) Dual-Agent A2A Dialogue Card -->
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">🤖 两个智能体如何对话交接（A2A）</span>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">Ops ↔ ResCtl</span>
+            </div>
+            <div class="a2a-list" id="storyA2AList"></div>
+          </div>
+
+          <!-- 3) 5-Item QoS Dashboard with Glossary -->
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title mono" id="storyQosTitle">业务 5 项通信质量</span>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">悬停 ? 看解释</span>
+            </div>
+            <div id="storyPathStrip" style="margin-bottom:8px"></div>
+            <div class="qos-list" id="storyQosBars"></div>
+          </div>
+        </div>
+
+        <!-- Expert Sandbox Inspector -->
+        <div id="sandboxInspector" class="hidden" style="display:flex;flex-direction:column;gap:11px">
+          <div class="kpi-grid">
+            <div class="kpi-card"><div class="kpi-label">测试业务活跃</div><div class="kpi-val mono" id="kpiTestActive">-</div></div>
+            <div class="kpi-card"><div class="kpi-label">背景业务活跃</div><div class="kpi-val mono" id="kpiBgActive">-</div></div>
+            <div class="kpi-card"><div class="kpi-label">换路 / 接入</div><div class="kpi-val mono" id="kpiReroutes">-</div></div>
+            <div class="kpi-card"><div class="kpi-label">超载链路槽位</div><div class="kpi-val mono" id="kpiOversub">0</div></div>
+          </div>
+          <div class="card">
+            <div class="card-header"><span class="card-title">本秒事件与决策</span><span class="mono" style="font-size:11px;color:var(--text-muted)" id="tickEventCount">0</span></div>
+            <div class="feed" id="tickFeed"></div>
+          </div>
+          <div class="card">
+            <div class="card-header"><span class="card-title mono" id="sandboxSvcTitle">选中业务</span><span id="sandboxSvcBadge"></span></div>
+            <div id="sandboxSvcPaths" style="margin-bottom:8px"></div>
+            <div class="qos-list" id="sandboxQosBars"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">业务列表</span>
+              <input type="text" id="svcSearchInput" placeholder="搜索 ID..." style="width:105px;padding:3px 7px;font-size:11px" oninput="renderSandboxSvcList()" />
+            </div>
+            <div class="svc-list" id="svcList"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    let appMode = 'story'; // 'story' | 'sandbox'
+    let stories = [];
+    let currentStoryIdx = 0;
+    let currentActIdx = 0;
+    let storyTimer = null;
+
+    let catalog = null;
+    let simData = null;
+    let sandboxFrameIdx = 0;
+    let selectedSandboxSvc = null;
+    let sandboxTimer = null;
+
+    let spotlightOn = true;
+    let smartLayoutOn = true;
+    let viewBox = { x: 0, y: 0, w: 1000, h: 580 };
+    let defaultViewBox = { x: 0, y: 0, w: 1000, h: 580 };
+    let isPanning = false;
+    let panStart = { x: 0, y: 0, vx: 0, vy: 0 };
+
+    const GLOSSARY = {
+      bw: '带宽（像高速公路宽度）：整条路能跑多快，取决于沿途最窄的那一段（木桶效应）。',
+      delay: '时延（单程耗时）：数据包从起点走到终点要几毫秒，越小越不卡。',
+      jitter: '抖动（快慢波动）：时延忽大忽小会让语音断断续续、视频卡顿。',
+      loss: '丢包率：发 100 个数据包半路丢了几个，越低画面越完整。',
+      ber: '误码率 BER：传一百万个二进制位错几个，超标会导致数据乱码。',
+    };
+
+    function fmtBw(bps) {
+      if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' Gbps';
+      if (bps >= 1e6) return (bps / 1e6).toFixed(2) + ' Mbps';
+      if (bps >= 1e3) return (bps / 1e3).toFixed(1) + ' kbps';
+      return bps + ' bps';
+    }
+    function fmtSci(v) {
+      if (v === 0) return '0';
+      if (v < 0.001) return v.toExponential(2);
+      return Number(v).toFixed(4);
+    }
+
+    function setTheme(theme) {
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('themeLinearBtn').classList.toggle('active', theme === 'linear-dark');
+      document.getElementById('themeVercelBtn').classList.toggle('active', theme === 'vercel-light');
+      renderActiveView();
+    }
+
+    function switchAppMode(mode) {
+      stopAllTimers();
+      appMode = mode;
+      document.getElementById('modeStoryBtn').classList.toggle('active', mode === 'story');
+      document.getElementById('modeSandboxBtn').classList.toggle('active', mode === 'sandbox');
+
+      const isStory = mode === 'story';
+      document.getElementById('storyRail').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxRail').classList.toggle('hidden', isStory);
+      document.getElementById('narrationBanner').classList.toggle('hidden', !isStory);
+      document.getElementById('storyDock').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxDock').classList.toggle('hidden', isStory);
+      document.getElementById('storyInspector').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxInspector').classList.toggle('hidden', isStory);
+
+      resetZoom();
+      if (!isStory && !simData) {
+        runCustomSimulation();
+      } else {
+        renderActiveView();
+      }
+    }
+
+    function stopAllTimers() {
+      if (storyTimer) { clearInterval(storyTimer); storyTimer = null; }
+      if (sandboxTimer) { clearInterval(sandboxTimer); sandboxTimer = null; }
+      const b1 = document.getElementById('storyAutoPlayBigBtn');
+      const b2 = document.getElementById('dockPlayBtn');
+      const b3 = document.getElementById('sandboxPlayBtn');
+      if (b1) b1.textContent = '▶ 自动慢动作演示当前故事';
+      if (b2) { b2.textContent = '▶ 自动播放 (3.5s/幕)'; b2.classList.remove('active'); }
+      if (b3) { b3.textContent = '▶ 自动播放'; b3.classList.remove('active'); }
+    }
+
+    function toggleSpotlight() {
+      spotlightOn = !spotlightOn;
+      document.getElementById('btnSpotlight').classList.toggle('active', spotlightOn);
+      resetZoom();
+      renderActiveView();
+    }
+
+    function toggleSmartLayout() {
+      smartLayoutOn = !smartLayoutOn;
+      document.getElementById('btnSmartLayout').classList.toggle('active', smartLayoutOn);
+      resetZoom();
+      renderActiveView();
+    }
+
+    async function init() {
+      const [sResp, cResp] = await Promise.all([fetch('/api/stories'), fetch('/api/catalog')]);
+      stories = (await sResp.json()).stories;
+      catalog = await cResp.json();
+
+      renderStoryList();
+      populateSandboxSelectors();
+      setupSvgPanZoom();
+
+      document.getElementById('enableCapacityChk').addEventListener('change', (e) => {
+        document.getElementById('p2OptionsBox').style.display = e.target.checked ? 'block' : 'none';
+      });
+      document.getElementById('suiteSelect').addEventListener('change', onSuiteChange);
+      document.getElementById('scenarioSelect').addEventListener('change', onScenarioChange);
+
+      window.addEventListener('keydown', (e) => {
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+        if (appMode === 'story') {
+          if (e.key === 'ArrowRight') stepAct(1);
+          else if (e.key === 'ArrowLeft') stepAct(-1);
+          else if (e.key === ' ') { e.preventDefault(); toggleStoryAutoPlay(); }
+        } else {
+          if (e.key === 'ArrowRight') stepSandboxFrame(1);
+          else if (e.key === 'ArrowLeft') stepSandboxFrame(-1);
+          else if (e.key === ' ') { e.preventDefault(); toggleSandboxPlay(); }
+        }
+      });
+
+      selectStory(0, false);
+    }
+
+    /* =========================================================================
+       STORY THEATER LOGIC
+       ========================================================================= */
+    function renderStoryList() {
+      const el = document.getElementById('storyList');
+      el.innerHTML = stories.map((st, i) => `
+        <button class="story-card ${i === currentStoryIdx ? 'active' : ''}" onclick="selectStory(${i}, false)">
+          <div class="story-head">
+            <span class="story-title">${st.number} ${st.title}</span>
+            <span class="story-badge mono">${st.badge}</span>
+          </div>
+          <div class="story-sub">${st.subtitle}</div>
+        </button>
+      `).join('');
+    }
+
+    function selectStory(idx, autoStart) {
+      stopAllTimers();
+      currentStoryIdx = idx;
+      currentActIdx = 0;
+      resetZoom();
+      renderStoryList();
+      renderStoryView();
+      if (autoStart) toggleStoryAutoPlay();
+    }
+
+    function stepAct(delta) {
+      const st = stories[currentStoryIdx];
+      if (!st) return;
+      const next = Math.max(0, Math.min(st.acts.length - 1, currentActIdx + delta));
+      if (next !== currentActIdx) {
+        currentActIdx = next;
+        renderStoryView();
+      }
+    }
+
+    function toggleStoryAutoPlay() {
+      if (storyTimer) { stopAllTimers(); return; }
+      const st = stories[currentStoryIdx];
+      if (!st) return;
+      if (currentActIdx >= st.acts.length - 1) {
+        currentActIdx = 0;
+        renderStoryView();
+      }
+      document.getElementById('storyAutoPlayBigBtn').textContent = '⏸ 暂停自动演示';
+      const dockBtn = document.getElementById('dockPlayBtn');
+      dockBtn.textContent = '⏸ 暂停播放';
+      dockBtn.classList.add('active');
+
+      storyTimer = setInterval(() => {
+        if (currentActIdx >= st.acts.length - 1) {
+          stopAllTimers();
+          return;
+        }
+        currentActIdx += 1;
+        renderStoryView();
+      }, 3500);
+    }
+
+    function renderActiveView() {
+      if (appMode === 'story') renderStoryView();
+      else if (simData) renderSandboxFrame();
+    }
+
+    function renderStoryView() {
+      const st = stories[currentStoryIdx];
+      if (!st) return;
+      const act = st.acts[currentActIdx];
+
+      // Banner
+      const banner = document.getElementById('narrationBanner');
+      const bannerTone = ['VIOLATED', 'BROKEN', 'FAILED', 'OVERLOADED'].includes(act.serviceStatus)
+        ? 'tone-err'
+        : act.actNumber === 4 ? 'tone-ok' : 'tone-accent';
+      banner.className = `narration-banner ${bannerTone}`;
+      document.getElementById('narrationHeadline').textContent = act.headline;
+      document.getElementById('narrationBody').textContent = act.narration;
+      document.getElementById('narrationTimePill').textContent = act.timeLabel;
+      document.getElementById('storySourceLabel').textContent = `数据来源: ${st.dataSource}`;
+      document.getElementById('mapInfoPill').textContent =
+        `${spotlightOn ? '聚光灯聚焦' : '全网视野'} · ${smartLayoutOn ? '防重叠清晰排布' : '原始 GIS 坐标'}`;
+
+      // 4-Act Stepper
+      document.getElementById('actStepper').innerHTML = st.acts.map((a, i) => `
+        <button class="act-step-btn ${i === currentActIdx ? 'active' : i < currentActIdx ? 'done' : ''}"
+          onclick="stopAllTimers(); currentActIdx=${i}; renderStoryView();">
+          <span>${a.shortTitle}</span>
+          <span class="mono" style="font-size:10px;opacity:0.7">${i + 1}/4</span>
+        </button>
+      `).join('');
+
+      // Status pill
+      const statusBadge = document.getElementById('storySvcStatusPill');
+      const isBad = ['VIOLATED', 'BROKEN', 'FAILED', 'OVERLOADED'].includes(act.serviceStatus);
+      const isGood = act.serviceStatus === 'ACTIVE';
+      statusBadge.innerHTML = `<span class="pill ${isBad ? 'fail' : isGood ? 'pass' : 'warn'}"><span class="dot"></span>${act.serviceStatus}</span>`;
+
+      // Before -> After Diffs
+      document.getElementById('storyDiffList').innerHTML = act.diffs.map((d) => `
+        <div class="diff-row tone-${d.tone}">
+          <div class="diff-label">${d.label}</div>
+          <div class="diff-values mono">
+            <span class="diff-before">${d.before}</span>
+            <span class="diff-arrow">→</span>
+            <span class="diff-after">${d.after}</span>
+          </div>
+        </div>
+      `).join('');
+
+      // A2A Ops <-> ResCtl Dialogue
+      document.getElementById('storyA2AList').innerHTML = act.a2aMessages.map((msg) => {
+        const jsonBlock = msg.payload
+          ? `<details class="a2a-json-details"><summary>查看真实 JSON 交接报文 ▾</summary><pre class="a2a-json-pre mono">${JSON.stringify(msg.payload, null, 2)}</pre></details>`
+          : '';
+        return `
+          <div class="a2a-bubble ${msg.sender}">
+            <div class="a2a-sender">
+              <span>${msg.sender === 'ops' ? '🔵 ' : '🟣 '}${msg.role}</span>
+              <span class="mono" style="font-size:10px;opacity:0.8">${msg.sender === 'ops' ? 'OPS' : 'RESCTL'}</span>
+            </div>
+            <div class="a2a-text">${msg.text}</div>
+            ${jsonBlock}
+          </div>
+        `;
+      }).join('');
+
+      // QoS Bars & Path Strip
+      const svc = st.service;
+      document.getElementById('storyQosTitle').textContent = `${svc.serviceId}（${svc.srcNodeId} → ${svc.dstNodeId}）`;
+      let pathHtml = '';
+      if (act.oldFailedPath && act.oldFailedPath.length) {
+        pathHtml += `<div style="font-size:11px;color:var(--err);margin-bottom:2px">失效旧路：</div>`;
+        pathHtml += `<div class="hop-strip" style="margin-bottom:6px">${act.oldFailedPath.map((l) => `<span class="hop-pill bad mono">${l}</span>`).join('<span class="hop-arrow">→</span>')}</div>`;
+      }
+      if (act.activePath && act.activePath.length) {
+        const cls = act.packetState === 'failed' ? 'bad' : 'accent';
+        pathHtml += `<div style="font-size:11px;color:var(--text-muted)">${act.packetState === 'failed' ? '正在出错的旧路' : '当前活跃路径'}（${act.activePath.length} 跳）：</div>`;
+        pathHtml += `<div class="hop-strip">${act.activePath.map((l) => `<span class="hop-pill ${cls} mono">${l}</span>`).join('<span class="hop-arrow">→</span>')}</div>`;
+      } else if (act.previewPaths && act.previewPaths.length) {
+        pathHtml += act.previewPaths.map((pp) => `
+          <div style="font-size:11px;color:var(--ok);margin-top:4px">${pp.label}</div>
+          <div class="hop-strip">${pp.linkIds.map((l) => `<span class="hop-pill mono">${l}</span>`).join('<span class="hop-arrow">→</span>')}</div>
+        `).join('');
+      }
+      document.getElementById('storyPathStrip').innerHTML = pathHtml;
+      renderQoSBars('storyQosBars', svc.requirement, act.evaluation);
+
+      // Map
+      renderSvgMap({
+        nodes: act.nodes,
+        links: act.links,
+        focusNodes: spotlightOn ? new Set(st.focusNodes) : null,
+        activePath: act.activePath || [],
+        activeNodes: act.activeNodes || [],
+        oldFailedPath: act.oldFailedPath || [],
+        previewPaths: act.previewPaths || [],
+        packetState: act.packetState || 'none',
+        faultLinkId: act.faultLinkId || null,
+        highlightLinks: act.highlightLinks || {},
+        highlightNodes: act.highlightNodes || {},
+        srcNodeId: svc.srcNodeId,
+        dstNodeId: svc.dstNodeId,
+        showCapacityBars: st.enableCapacity,
+      });
+    }
+
+    function renderQoSBars(containerId, req, evaluation) {
+      const el = document.getElementById(containerId);
+      const m = evaluation?.metrics;
+      if (!m) {
+        const errText = evaluation?.failureReasons?.length
+          ? `不可用原因：${evaluation.failureReasons[0]}`
+          : `业务需求：带宽 ≥ ${fmtBw(req.bandwidthBps)} · 时延 ≤ ${req.delayMs} ms · 误码 ≤ ${fmtSci(req.ber)}`;
+        el.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted);padding:4px 0">${errText}</div>`;
+        return;
+      }
+
+      const items = [
+        { key: 'bw', name: '带宽（下限 ≥）', actual: fmtBw(m.bandwidthBps), limit: fmtBw(req.bandwidthBps), ok: m.bandwidthBps >= req.bandwidthBps, pct: m.bandwidthBps >= req.bandwidthBps ? 100 : Math.max(8, Math.round((m.bandwidthBps / req.bandwidthBps) * 100)), invert: true },
+        { key: 'delay', name: '端到端时延（≤）', actual: `${m.delayMs.toFixed(1)} ms`, limit: `${req.delayMs} ms`, ok: m.delayMs <= req.delayMs, pct: Math.min(100, Math.max(5, Math.round((m.delayMs / req.delayMs) * 100))) },
+        { key: 'jitter', name: '端到端抖动（≤）', actual: `${m.jitterMs.toFixed(2)} ms`, limit: `${req.jitterMs} ms`, ok: m.jitterMs <= req.jitterMs, pct: Math.min(100, Math.max(5, Math.round((m.jitterMs / req.jitterMs) * 100))) },
+        { key: 'loss', name: '端到端丢包率（≤）', actual: `${m.packetLossPct.toFixed(3)}%`, limit: `${(req.packetLossRate * 100).toFixed(2)}%`, ok: m.packetLossRate <= req.packetLossRate, pct: Math.min(100, Math.max(5, Math.round((m.packetLossRate / req.packetLossRate) * 100))) },
+        { key: 'ber', name: '端到端误码率（≤）', actual: fmtSci(m.ber), limit: fmtSci(req.ber), ok: m.ber <= req.ber, pct: Math.min(100, Math.max(5, Math.round((m.ber / req.ber) * 100))) },
+      ];
+
+      el.innerHTML = items.map((it) => {
+        const cls = !it.ok ? 'bad' : (!it.invert && it.pct > 80 ? 'warn' : 'ok');
+        return `
+          <div class="qos-row">
+            <div class="qos-row-top">
+              <span class="qos-name">${it.name}<span class="help-dot" title="${GLOSSARY[it.key]}">?</span></span>
+              <span class="qos-vals mono ${it.ok ? '' : 'bad'}">${it.actual} / ${it.limit} ${it.ok ? '✓' : '✕ 超标!'}</span>
+            </div>
+            <div class="qos-track"><div class="qos-fill ${cls}" style="width:${it.pct}%"></div></div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    /* =========================================================================
+       ANTI-OVERLAP SMART LAYOUT + ANIMATED PACKET SVG RENDERER
+       ========================================================================= */
+    let lastRenderedMapState = null;
+
+    function computeCoords(nodes, focusSet) {
+      const targetNodes = focusSet && focusSet.size >= 2
+        ? Object.values(nodes).filter((n) => focusSet.has(n.nodeId))
+        : Object.values(nodes);
+
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of targetNodes) {
+        if (n.x < minX) minX = n.x;
+        if (n.x > maxX) maxX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.y > maxY) maxY = n.y;
+      }
+      const spanX = Math.max(1, maxX - minX);
+      const spanY = Math.max(1, maxY - minY);
+      const padX = 115, padY = 82;
+      const W = 1000 - padX * 2;
+      const H = 580 - padY * 2;
+
+      const coords = {};
+      for (const n of Object.values(nodes)) {
+        coords[n.nodeId] = {
+          sx: padX + ((n.x - minX) / spanX) * W,
+          sy: padY + (1 - (n.y - minY) / spanY) * H,
+        };
+      }
+
+      // 防重叠轻弹性排斥：仅对视口内的重点节点做确定性散开，保证文字标签绝不重叠
+      if (smartLayoutOn) {
+        const ids = targetNodes.map((n) => n.nodeId).sort();
+        const minDist = ids.length <= 10 ? 118 : 74;
+        for (let iter = 0; iter < 55; iter++) {
+          for (let i = 0; i < ids.length; i++) {
+            for (let j = i + 1; j < ids.length; j++) {
+              const a = coords[ids[i]], b = coords[ids[j]];
+              let dx = b.sx - a.sx;
+              let dy = b.sy - a.sy;
+              let d = Math.hypot(dx, dy);
+              if (d < 0.1) { dx = 1; dy = 0.5; d = 1.12; }
+              if (d < minDist) {
+                const push = (minDist - d) * 0.36;
+                const ux = dx / d, uy = dy / d;
+                a.sx -= ux * push; a.sy -= uy * push;
+                b.sx += ux * push; b.sy += uy * push;
+              }
+            }
+          }
+          // 约束在画布安全区内
+          for (const id of ids) {
+            coords[id].sx = Math.max(82, Math.min(918, coords[id].sx));
+            coords[id].sy = Math.max(66, Math.min(500, coords[id].sy));
+          }
+        }
+      }
+      return coords;
+    }
+
+    function renderSvgMap(state) {
+      lastRenderedMapState = state;
+      const svg = document.getElementById('topoSvg');
+      svg.setAttribute('viewBox', `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`);
+      const coords = computeCoords(state.nodes, state.focusNodes);
+
+      const style = getComputedStyle(document.documentElement);
+      const cBase = style.getPropertyValue('--map-link-base').trim();
+      const cAccent = style.getPropertyValue('--accent-hover').trim();
+      const cErr = style.getPropertyValue('--err').trim();
+      const cWarn = style.getPropertyValue('--warn').trim();
+      const cOk = style.getPropertyValue('--ok').trim();
+      const cLabel = style.getPropertyValue('--map-node-label').trim();
+      const cPillBg = style.getPropertyValue('--pill-bg').trim();
+
+      const activeSet = new Set(state.activePath || []);
+      const oldSet = new Set(state.oldFailedPath || []);
+      const previewMap = {};
+      for (const pp of (state.previewPaths || [])) {
+        for (const lid of pp.linkIds) {
+          if (!previewMap[lid]) previewMap[lid] = pp.tone === 'ok' ? cOk : cAccent;
+        }
+      }
+
+      const pairGroups = {};
+      for (const link of Object.values(state.links)) {
+        const key = [link.srcNodeId, link.dstNodeId].sort().join('--');
+        (pairGroups[key] = pairGroups[key] || []).push(link.linkId);
+      }
+
+      const linkGeom = {};
+      let html = '';
+
+      // 1) 链路层
+      const sortedLinks = Object.values(state.links).sort((a, b) => {
+        const score = (l) => (activeSet.has(l.linkId) ? 4 : previewMap[l.linkId] ? 3 : oldSet.has(l.linkId) ? 2 : state.highlightLinks[l.linkId] ? 2 : 0);
+        return score(a) - score(b);
+      });
+
+      for (const link of sortedLinks) {
+        const p1 = coords[link.srcNodeId], p2 = coords[link.dstNodeId];
+        if (!p1 || !p2) continue;
+        const inFocus = !state.focusNodes || (state.focusNodes.has(link.srcNodeId) && state.focusNodes.has(link.dstNodeId));
+
+        const key = [link.srcNodeId, link.dstNodeId].sort().join('--');
+        const group = pairGroups[key];
+        const idxG = group.indexOf(link.linkId);
+        const curveOffset = group.length > 1 ? (idxG - (group.length - 1) / 2) * 42 : 0;
+
+        const mx = (p1.sx + p2.sx) / 2, my = (p1.sy + p2.sy) / 2;
+        const dx = p2.sx - p1.sx, dy = p2.sy - p1.sy;
+        const dist = Math.hypot(dx, dy) || 1;
+        const cx = mx + (-dy / dist) * curveOffset;
+        const cy = my + (dx / dist) * curveOffset;
+        const dAttr = curveOffset === 0
+          ? `M ${p1.sx.toFixed(1)} ${p1.sy.toFixed(1)} L ${p2.sx.toFixed(1)} ${p2.sy.toFixed(1)}`
+          : `M ${p1.sx.toFixed(1)} ${p1.sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${p2.sx.toFixed(1)} ${p2.sy.toFixed(1)}`;
+        const lx = curveOffset === 0 ? mx : (p1.sx + 2 * cx + p2.sx) / 4;
+        const ly = curveOffset === 0 ? my : (p1.sy + 2 * cy + p2.sy) / 4;
+        linkGeom[link.linkId] = { p1, p2, cx, cy, curveOffset, lx, ly };
+
+        const isActive = activeSet.has(link.linkId);
+        const isOldOnly = oldSet.has(link.linkId) && !isActive;
+        const isPreview = Boolean(previewMap[link.linkId]) && !isActive;
+        const isDown = link.status !== 'up';
+        const hl = state.highlightLinks[link.linkId];
+
+        let stroke = cBase, width = 1.6, opacity = inFocus ? 0.55 : 0.12, dash = '';
+
+        if (state.showCapacityBars && link.utilization > 0 && !isDown && inFocus) {
+          width = 2.2 + Math.min(3.6, link.utilization * 3.2);
+          if (link.utilization > 1.0) { stroke = cErr; opacity = 0.95; }
+          else if (link.utilization >= 0.75) { stroke = cWarn; opacity = 0.88; }
+        }
+        if (hl) {
+          stroke = hl.tone === 'err' ? cErr : hl.tone === 'ok' ? cOk : cWarn;
+          width = Math.max(width, 3.2); opacity = 0.95;
+        }
+        if (isDown) { stroke = cErr; width = 2.8; dash = '6 4'; opacity = 0.9; }
+        if (isOldOnly) { stroke = cErr; width = 3.0; dash = '7 4'; opacity = 0.85; }
+        if (isPreview) { stroke = previewMap[link.linkId]; width = 3.0; dash = '6 4'; opacity = 0.95; }
+
+        html += `<path d="${dAttr}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-opacity="${opacity}" ${dash ? `stroke-dasharray="${dash}"` : ''} />`;
+
+        if (isActive) {
+          const activeColor = state.packetState === 'failed' ? cErr : cAccent;
+          html += `<path d="${dAttr}" fill="none" stroke="${activeColor}" stroke-width="6.5" stroke-opacity="0.22" stroke-linecap="round" />`;
+          html += `<path d="${dAttr}" fill="none" stroke="${activeColor}" stroke-width="3.0" class="path-flow" stroke-linecap="round" />`;
+        }
+
+        // Hover hitbox
+        if (inFocus) {
+          html += `<path d="${dAttr}" fill="none" stroke="transparent" stroke-width="15" style="cursor:pointer"
+            onmouseenter="showLinkTooltip(event, '${link.linkId}')" onmousemove="moveTooltip(event)" onmouseleave="hideTooltip()" />`;
+        }
+
+        // 标签或突出标注气泡
+        if (hl && hl.tag) {
+          const tagCol = hl.tone === 'err' ? cErr : hl.tone === 'ok' ? cOk : cWarn;
+          const bw = Math.max(72, hl.tag.length * 7.2 + 16);
+          html += `<g transform="translate(${lx.toFixed(1)}, ${(ly - 13).toFixed(1)})" style="pointer-events:none">
+            <rect x="${(-bw / 2).toFixed(1)}" y="-11" width="${bw.toFixed(1)}" height="20" rx="5" fill="${cPillBg}" stroke="${tagCol}" stroke-width="1.3" />
+            <text y="3" text-anchor="middle" font-size="10.5" font-weight="600" class="mono" fill="${tagCol}">${hl.tag}</text>
+          </g>`;
+        } else if (state.showCapacityBars && inFocus && link.reservedBps > 0) {
+          const pct = Math.round(link.utilization * 100);
+          const capText = `${(link.reservedBps / 1e6).toFixed(0)}/${(link.params.bandwidthBps / 1e6).toFixed(0)}M (${pct}%)`;
+          const capCol = link.utilization > 1 ? cErr : link.utilization >= 0.75 ? cWarn : cOk;
+          html += `<g transform="translate(${lx.toFixed(1)}, ${(ly - 11).toFixed(1)})" style="pointer-events:none">
+            <rect x="-44" y="-9" width="88" height="17" rx="4" fill="${cPillBg}" stroke="${capCol}" stroke-width="1" />
+            <text y="3" text-anchor="middle" font-size="9.5" font-weight="600" class="mono" fill="${capCol}">${capText}</text>
+          </g>`;
+        } else if (inFocus && (isActive || isOldOnly || isPreview || isDown || Object.keys(state.links).length <= 35)) {
+          const txtCol = isDown || isOldOnly ? cErr : isActive ? (state.packetState === 'failed' ? cErr : cAccent) : cLabel;
+          html += `<text x="${lx.toFixed(1)}" y="${(ly - 5).toFixed(1)}" text-anchor="middle" font-size="10" class="mono" fill="${txtCol}" font-weight="${isActive ? '600' : '400'}" style="pointer-events:none">${link.linkId}</text>`;
+        }
+      }
+
+      // 2) 沿着活跃路径真实移动的数据包小圆点（<animateMotion>）
+      if (state.activePath && state.activePath.length > 0 && state.activeNodes && state.activeNodes.length === state.activePath.length + 1 && state.packetState !== 'none') {
+        const orderedPathD = buildContinuousPathD(state.activePath, state.activeNodes, coords, linkGeom, state.packetState === 'failed' ? state.faultLinkId : null);
+        if (orderedPathD) {
+          const pktCol = state.packetState === 'failed' ? cErr : cAccent;
+          html += `<path id="pktMotionTrack" d="${orderedPathD}" fill="none" stroke="none" />`;
+          const count = state.packetState === 'failed' ? 2 : 3;
+          const dur = state.packetState === 'failed' ? 2.4 : 2.8;
+          for (let k = 0; k < count; k++) {
+            const begin = (k * (dur / count)).toFixed(2) + 's';
+            html += `<circle r="5" fill="${pktCol}" stroke="#ffffff" stroke-width="1.5">
+              <animateMotion dur="${dur}s" begin="${begin}" repeatCount="indefinite"><mpath href="#pktMotionTrack" /></animateMotion>
+            </circle>`;
+          }
+        }
+      }
+
+      // 3) 节点层
+      const activeNodeSet = new Set(state.activeNodes || []);
+      for (const node of Object.values(state.nodes)) {
+        const p = coords[node.nodeId];
+        if (!p) continue;
+        const inFocus = !state.focusNodes || state.focusNodes.has(node.nodeId);
+        const offline = node.status !== 'online';
+        const isSrc = state.srcNodeId === node.nodeId;
+        const isDst = state.dstNodeId === node.nodeId;
+        const onPath = activeNodeSet.has(node.nodeId);
+        const nhl = state.highlightNodes[node.nodeId];
+
+        let fill = node.nodeType === 'uav' ? '#3b82f6' : node.nodeType === 'ground' ? '#22c55e' : '#f59e0b';
+        if (offline) fill = '#52525b';
+        const op = inFocus ? 1 : 0.16;
+
+        html += `<g transform="translate(${p.sx.toFixed(1)}, ${p.sy.toFixed(1)})" opacity="${op}" style="cursor:pointer"
+          onmouseenter="showNodeTooltip(event, '${node.nodeId}')" onmousemove="moveTooltip(event)" onmouseleave="hideTooltip()">`;
+
+        if ((isSrc || isDst || nhl) && inFocus) {
+          const rc = offline ? cErr : nhl?.tone === 'warn' ? cWarn : cAccent;
+          html += `<circle r="15" fill="none" stroke="${rc}" stroke-width="2" class="${offline ? 'pulse-err' : ''}" />`;
+        }
+
+        if (node.nodeType === 'uav') {
+          html += `<polygon points="0,-9 8.5,7.5 -8.5,7.5" fill="${fill}" stroke="${onPath ? '#fff' : 'rgba(0,0,0,0.45)'}" stroke-width="${onPath ? 2 : 1}" />`;
+        } else if (node.nodeType === 'ground') {
+          html += `<rect x="-7.5" y="-7.5" width="15" height="15" rx="3.5" fill="${fill}" stroke="${onPath ? '#fff' : 'rgba(0,0,0,0.45)'}" stroke-width="${onPath ? 2 : 1}" />`;
+        } else {
+          html += `<polygon points="0,-9 9,0 0,9 -9,0" fill="${fill}" stroke="${onPath ? '#fff' : 'rgba(0,0,0,0.45)'}" stroke-width="${onPath ? 2 : 1}" />`;
+        }
+
+        if (offline) {
+          html += `<line x1="-7" y1="-7" x2="7" y2="7" stroke="${cErr}" stroke-width="2.5" />`;
+          html += `<line x1="7" y1="-7" x2="-7" y2="7" stroke="${cErr}" stroke-width="2.5" />`;
+        }
+
+        if (inFocus) {
+          const label = isSrc ? `${node.nodeId} (起点)` : isDst ? `${node.nodeId} (终点)` : node.nodeId;
+          const lCol = offline ? cErr : (isSrc || isDst) ? cAccent : cLabel;
+          html += `<text y="22" text-anchor="middle" font-size="11" class="mono" fill="${lCol}" font-weight="${isSrc || isDst || onPath ? '600' : '500'}">${label}</text>`;
+          if (nhl && nhl.tag) {
+            const tc = nhl.tone === 'err' ? cErr : nhl.tone === 'ok' ? cOk : nhl.tone === 'warn' ? cWarn : cAccent;
+            const bw = Math.max(76, nhl.tag.length * 7.2 + 16);
+            html += `<g transform="translate(0, -24)" style="pointer-events:none">
+              <rect x="${(-bw / 2).toFixed(1)}" y="-10" width="${bw.toFixed(1)}" height="19" rx="5" fill="${cPillBg}" stroke="${tc}" stroke-width="1.3" />
+              <text y="3" text-anchor="middle" font-size="10" font-weight="600" class="mono" fill="${tc}">${nhl.tag}</text>
+            </g>`;
+          }
+        }
+        html += `</g>`;
+      }
+
+      svg.innerHTML = html;
+    }
+
+    function buildContinuousPathD(linkIds, nodeIds, coords, linkGeom, stopAtLinkId) {
+      const startP = coords[nodeIds[0]];
+      if (!startP) return '';
+      let d = `M ${startP.sx.toFixed(1)} ${startP.sy.toFixed(1)}`;
+      for (let i = 0; i < linkIds.length; i++) {
+        const lid = linkIds[i];
+        const nextP = coords[nodeIds[i + 1]];
+        const g = linkGeom[lid];
+        if (!nextP || !g) break;
+        if (g.curveOffset === 0) {
+          d += ` L ${nextP.sx.toFixed(1)} ${nextP.sy.toFixed(1)}`;
+        } else {
+          d += ` Q ${g.cx.toFixed(1)} ${g.cy.toFixed(1)} ${nextP.sx.toFixed(1)} ${nextP.sy.toFixed(1)}`;
+        }
+        if (stopAtLinkId && lid === stopAtLinkId) break;
+      }
+      return d;
+    }
+
+    function showLinkTooltip(evt, linkId) {
+      if (!lastRenderedMapState) return;
+      const l = lastRenderedMapState.links[linkId];
+      if (!l) return;
+      const tip = document.getElementById('tooltip');
+      const capRow = lastRenderedMapState.showCapacityBars
+        ? `<span>已占 / 利用率</span><span class="val mono">${fmtBw(l.reservedBps)} (${(l.utilization * 100).toFixed(0)}%)</span>`
+        : '';
+      tip.innerHTML = `
+        <div class="tooltip-title mono"><span>${l.linkId} · ${l.linkType.toUpperCase()}</span><span style="color:${l.status === 'up' ? 'var(--ok)' : 'var(--err)'}">${l.status.toUpperCase()}</span></div>
+        <div class="tooltip-grid">
+          <span>两端</span><span class="val mono">${l.srcNodeId} ↔ ${l.dstNodeId}</span>
+          <span>标称带宽</span><span class="val mono">${fmtBw(l.params.bandwidthBps)}</span>
+          ${capRow}
+          <span>时延 / 抖动</span><span class="val mono">${l.params.delayMs} ms / ${l.params.jitterMs} ms</span>
+          <span>误码率 BER</span><span class="val mono">${fmtSci(l.params.ber)}</span>
+          <span>丢包率</span><span class="val mono">${(l.params.packetLossRate * 100).toFixed(3)}%</span>
+        </div>
+      `;
+      tip.style.display = 'block';
+      moveTooltip(evt);
+    }
+
+    function showNodeTooltip(evt, nodeId) {
+      if (!lastRenderedMapState) return;
+      const n = lastRenderedMapState.nodes[nodeId];
+      if (!n) return;
+      const tip = document.getElementById('tooltip');
+      tip.innerHTML = `
+        <div class="tooltip-title mono"><span>${n.nodeId} (${n.name})</span><span style="color:${n.status === 'online' ? 'var(--ok)' : 'var(--err)'}">${n.status.toUpperCase()}</span></div>
+        <div class="tooltip-grid">
+          <span>节点类型</span><span class="val mono">${n.nodeType}</span>
+          <span>IP 地址</span><span class="val mono">${n.ip}</span>
+          <span>逻辑坐标</span><span class="val mono">(${(n.x / 1000).toFixed(1)}, ${(n.y / 1000).toFixed(1)}) km</span>
+        </div>
+      `;
+      tip.style.display = 'block';
+      moveTooltip(evt);
+    }
+
+    function moveTooltip(evt) {
+      const wrap = document.getElementById('canvasWrap').getBoundingClientRect();
+      const tip = document.getElementById('tooltip');
+      let left = evt.clientX - wrap.left + 14;
+      let top = evt.clientY - wrap.top + 14;
+      if (left + 265 > wrap.width) left = Math.max(8, left - 275);
+      if (top + 165 > wrap.height) top = Math.max(8, top - 170);
+      tip.style.left = left + 'px';
+      tip.style.top = top + 'px';
+    }
+    function hideTooltip() { document.getElementById('tooltip').style.display = 'none'; }
+
+    function setupSvgPanZoom() {
+      const svg = document.getElementById('topoSvg');
+      svg.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        isPanning = true;
+        panStart = { x: e.clientX, y: e.clientY, vx: viewBox.x, vy: viewBox.y };
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!isPanning) return;
+        const rect = svg.getBoundingClientRect();
+        viewBox.x = panStart.vx - (e.clientX - panStart.x) * (viewBox.w / rect.width);
+        viewBox.y = panStart.vy - (e.clientY - panStart.y) * (viewBox.h / rect.height);
+        svg.setAttribute('viewBox', `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`);
+      });
+      window.addEventListener('mouseup', () => { isPanning = false; });
+      svg.addEventListener('wheel', (e) => { e.preventDefault(); zoomCanvas(e.deltaY < 0 ? 1.15 : 0.87); }, { passive: false });
+    }
+    function zoomCanvas(factor) {
+      const cx = viewBox.x + viewBox.w / 2, cy = viewBox.y + viewBox.h / 2;
+      viewBox.w = Math.max(220, Math.min(2200, viewBox.w / factor));
+      viewBox.h = Math.max(140, Math.min(1400, viewBox.h / factor));
+      viewBox.x = cx - viewBox.w / 2; viewBox.y = cy - viewBox.h / 2;
+      document.getElementById('topoSvg').setAttribute('viewBox', `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`);
+    }
+    function resetZoom() {
+      viewBox = { ...defaultViewBox };
+      document.getElementById('topoSvg').setAttribute('viewBox', `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`);
+    }
+
+    /* =========================================================================
+       EXPERT SANDBOX MODE (150 scripts)
+       ========================================================================= */
+    function populateSandboxSelectors() {
+      const suiteSel = document.getElementById('suiteSelect');
+      suiteSel.innerHTML = Object.keys(catalog.suites).map((s) => `<option value="${s}">${s}</option>`).join('');
+      onSuiteChange();
+    }
+    function onSuiteChange() {
+      const suiteId = document.getElementById('suiteSelect').value;
+      const sceSel = document.getElementById('scenarioSelect');
+      sceSel.innerHTML = Object.keys(catalog.suites[suiteId] || {}).map((s) => `<option value="${s}">${s}</option>`).join('');
+      onScenarioChange();
+    }
+    function onScenarioChange() {
+      const suiteId = document.getElementById('suiteSelect').value;
+      const sceId = document.getElementById('scenarioSelect').value;
+      const scriptSel = document.getElementById('scriptSelect');
+      scriptSel.innerHTML = (catalog.suites[suiteId]?.[sceId] || []).map((s) => `<option value="${s}">${s}</option>`).join('');
+    }
+
+    async function runCustomSimulation() {
+      stopAllTimers();
+      const btn = document.getElementById('runSandboxBtn');
+      btn.disabled = true; btn.textContent = '回放计算中...';
+      try {
+        const resp = await fetch('/api/simulate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            suiteId: document.getElementById('suiteSelect').value,
+            scenarioId: document.getElementById('scenarioSelect').value,
+            scriptId: document.getElementById('scriptSelect').value,
+            categories: [document.getElementById('categorySelect').value],
+            enableCapacity: document.getElementById('enableCapacityChk').checked,
+            capacityMode: document.getElementById('capacityModeSelect').value,
+            priorityPolicy: document.getElementById('priorityPolicySelect').value,
+          }),
+        });
+        simData = await resp.json();
+        sandboxFrameIdx = simData.frames.length > 1 ? 1 : 0;
+        const sids = Object.keys(simData.frames[sandboxFrameIdx].services);
+        selectedSandboxSvc = sids.find((s) => s.startsWith('TSV')) || sids[0] || null;
+        renderSandboxTimeline();
+        renderSandboxFrame();
+      } finally {
+        btn.disabled = false; btn.textContent = '运行离线回放';
+      }
+    }
+
+    function renderSandboxTimeline() {
+      document.getElementById('timelineStrip').innerHTML = simData.frames.map((f, idx) => `
+        <button class="tick-btn mono ${idx === sandboxFrameIdx ? 'active' : ''}"
+          onclick="stopAllTimers(); sandboxFrameIdx=${idx}; renderSandboxTimeline(); renderSandboxFrame();">${f.label}</button>
+      `).join('');
+    }
+    function stepSandboxFrame(delta) {
+      if (!simData) return;
+      sandboxFrameIdx = Math.max(0, Math.min(simData.frames.length - 1, sandboxFrameIdx + delta));
+      renderSandboxTimeline(); renderSandboxFrame();
+    }
+    function toggleSandboxPlay() {
+      if (sandboxTimer) { stopAllTimers(); return; }
+      if (!simData) return;
+      if (sandboxFrameIdx >= simData.frames.length - 1) sandboxFrameIdx = 0;
+      const btn = document.getElementById('sandboxPlayBtn');
+      btn.textContent = '⏸ 暂停'; btn.classList.add('active');
+      sandboxTimer = setInterval(() => {
+        if (sandboxFrameIdx >= simData.frames.length - 1) { stopAllTimers(); return; }
+        sandboxFrameIdx += 1; renderSandboxTimeline(); renderSandboxFrame();
+      }, 1400);
+    }
+
+    function renderSandboxFrame() {
+      const f = simData.frames[sandboxFrameIdx];
+      document.getElementById('sandboxProgress').textContent = `帧 ${sandboxFrameIdx + 1} / ${simData.frames.length} · ${f.label}`;
+      document.getElementById('mapInfoPill').textContent = `${simData.scenarioId} / ${simData.scriptId} · ${f.label}`;
+      document.getElementById('kpiTestActive').textContent = `${f.summary.activeTest} / ${f.summary.totalTest}`;
+      document.getElementById('kpiBgActive').textContent = f.summary.totalBackground > 0 ? `${f.summary.activeBackground} / ${f.summary.totalBackground}` : '未跟踪';
+      document.getElementById('kpiReroutes').textContent = `${simData.totals.reroutes} / ${simData.totals.admits}`;
+      document.getElementById('kpiOversub').textContent = String(f.summary.oversubscribedSlots);
+
+      document.getElementById('tickEventCount').textContent = `${f.eventsApplied.length} 事件 · ${f.decisions.length} 决策`;
+      document.getElementById('tickFeed').innerHTML = f.decisions.length === 0 && f.eventsApplied.length === 0
+        ? `<div class="feed-item" style="color:var(--text-muted)">T=0s 初始分配完成</div>`
+        : f.eventsApplied.map((e) => `<div class="feed-item mono">${e.eventType} · t=${e.time}s</div>`).join('')
+          + f.decisions.map((d) => `<div class="feed-item" style="cursor:pointer" onclick="selectedSandboxSvc='${d.serviceId}'; renderSandboxFrame();"><b class="mono">${d.serviceId}</b> → <span class="mono">${d.action}</span></div>`).join('');
+
+      const svc = selectedSandboxSvc ? f.services[selectedSandboxSvc] : null;
+      document.getElementById('sandboxSvcTitle').textContent = svc ? `${svc.serviceId} (${svc.serviceType})` : '未选中业务';
+      document.getElementById('sandboxSvcBadge').innerHTML = svc ? `<span class="pill ${svc.status === 'ACTIVE' ? 'pass' : 'fail'}">${svc.status}</span>` : '';
+      document.getElementById('sandboxSvcPaths').innerHTML = svc?.activePath
+        ? `<div class="hop-strip">${svc.activePath.map((l) => `<span class="hop-pill accent mono">${l}</span>`).join('<span class="hop-arrow">→</span>')}</div>`
+        : '';
+      if (svc) renderQoSBars('sandboxQosBars', svc.requirement, svc.evaluation);
+      renderSandboxSvcList();
+
+      const selDec = f.decisions.find((d) => d.serviceId === selectedSandboxSvc);
+      const hlLinks = {};
+      for (const lid of f.changedLinkIds) hlLinks[lid] = { tone: 'warn', tag: `${lid} 变更` };
+      renderSvgMap({
+        nodes: f.nodes,
+        links: f.links,
+        focusNodes: spotlightOn && svc?.activeNodes?.length ? new Set(svc.activeNodes) : null,
+        activePath: svc?.activePath || [],
+        activeNodes: svc?.activeNodes || [],
+        oldFailedPath: selDec?.action === 'REROUTE' ? (selDec.oldPath || []) : [],
+        previewPaths: [],
+        packetState: svc?.activePath?.length ? 'healthy' : 'none',
+        highlightLinks: hlLinks,
+        highlightNodes: {},
+        srcNodeId: svc?.srcNodeId || null,
+        dstNodeId: svc?.dstNodeId || null,
+        showCapacityBars: simData.config.enableCapacity,
+      });
+    }
+
+    function renderSandboxSvcList() {
+      if (!simData) return;
+      const f = simData.frames[sandboxFrameIdx];
+      const q = (document.getElementById('svcSearchInput').value || '').trim().toLowerCase();
+      const svcs = Object.values(f.services).filter((s) => !q || s.serviceId.toLowerCase().includes(q));
+      document.getElementById('svcList').innerHTML = svcs.map((s) => `
+        <div class="svc-row ${s.serviceId === selectedSandboxSvc ? 'selected' : ''}" onclick="selectedSandboxSvc='${s.serviceId}'; renderSandboxFrame();">
+          <span class="mono" style="font-weight:600">${s.serviceId}</span>
+          <span style="color:var(--text-muted)">${s.serviceType} · P${s.priority} · ${fmtBw(s.requirement.bandwidthBps)}</span>
+          <span style="width:7px;height:7px;border-radius:50%;background:${s.status === 'ACTIVE' ? 'var(--ok)' : 'var(--err)'}"></span>
+        </div>
+      `).join('');
+    }
+
+    init();
+  </script>
+</body>
+</html>

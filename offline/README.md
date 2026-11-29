@@ -1,0 +1,111 @@
+# B03 离线通信网络资源管控（P0 + P1 + P2）
+
+本目录仅使用 Python 标准库实现 B03 离线开发框架：
+- **P0**：单业务 `TSV0001` 第 180 秒 `L00003` 参数劣化最小闭环（文件校验、多重图、QoS 复算、独立拓扑搜索、自动验收）。
+- **P1**：通用动态事件时间轴回放引擎，支持完整脚本按 `(time, 原数组序号)` 顺序回放（同秒事件先全部应用后再统一决策），覆盖 `link_param_change`、`link_state (down/up)`、`node_offline/node_online`、`service_adjust (op=add)`、`node_move`（更新坐标并单独标注移动后区间边界）与 `stop` 事件。
+- **P2**：多业务共享链路带宽预留账本与优先级竞争控制（[capacity.py](b03_offline/capacity.py)），支持背景业务与测试业务共同记账、换路原子切换（共用链路只记一次）、链路降容超载按优先级驱逐重建、双容量口径（`undirected_shared` / `directional`）与双优先级策略（`priority_only` / `test_first`）对照，以及带 `stateVersion` 与 `requestId` 幂等的 `CapacityController`（为 P3 LLM 工具接入做准备）。
+
+## 复现命令
+
+全部命令在 `offline/` 目录下直接运行（无需 Docker、无需第三方依赖）：
+
+```bash
+cd /home/pz/DXmatch/offline
+
+# 1) P0：运行 TSV0001 第 180 秒劣化单业务闭环
+python3 -m b03_offline run-case --case tsv0001-link-degrade
+
+# 2) P1：单流时间轴回放单个完整脚本
+python3 -m b03_offline replay-script \
+  --scenario data/data/scenarios/sce20261010-conf02/sce01 \
+  --script scripts/script-08.json \
+  --categories test
+
+# 3) P2：多业务共享链路容量回放（全量 30 背景 + 10 测试业务，保守双向共扣口径）
+python3 -m b03_offline replay-script \
+  --scenario data/data/scenarios/sce20261010-conf02/sce01 \
+  --script scripts/script-01.json \
+  --categories all \
+  --enable-capacity \
+  --capacity-mode undirected_shared \
+  --priority-policy priority_only \
+  --summary-only
+
+# 4) P2：对照实验（双出口分向计账 + 测试业务优先策略）
+python3 -m b03_offline replay-script \
+  --scenario data/data/scenarios/sce20261010-conf02/sce01 \
+  --script scripts/script-01.json \
+  --categories all \
+  --enable-capacity \
+  --capacity-mode directional \
+  --priority-policy test_first \
+  --summary-only
+
+# 5) P2：批量跑完 conf02 套件全部 50 条脚本（全业务共享容量验证）
+python3 -m b03_offline replay-all \
+  --suites sce20261010-conf02 \
+  --categories all \
+  --enable-capacity \
+  --capacity-mode directional \
+  --priority-policy test_first
+
+# 6) P3：双智能体与量化小模型同题评测（生成 trace.jsonl 与 summary.csv）
+# 先用纯规则 vs 本地模拟 LLM 验证闭环：
+python3 -m b03_offline eval-agents --mode rule-vs-mock --out-dir offline/runs/p3_mock
+
+# 接入本机或内网部署的小参数 Qwen 模型（Ollama / vLLM / 官方 eval-litellm 均兼容）：
+python3 -m b03_offline eval-agents \
+  --mode rule-vs-llm \
+  --base-url http://127.0.0.1:11434/v1 \
+  --model qwen2.5:3b \
+  --api-key "" \
+  --out-dir offline/runs/p3_qwen
+
+# 7) 启动可视化推演沙盘网页（awesome-design-md Linear Dark / Vercel Light 双主题）
+python3 -m b03_offline serve --host 127.0.0.1 --port 8765
+# 浏览器打开 http://127.0.0.1:8765
+
+# 8) 运行全部自动单元测试（P0 + P1 + P2 + P3 + Web）
+python3 -m unittest discover -s tests -v
+```
+
+## 目录结构
+
+```text
+offline/
+├── README.md                       # 本说明文档
+├── b03_offline/
+│   ├── __init__.py
+│   ├── __main__.py                 # 支持 python3 -m b03_offline
+│   ├── data_loader.py              # 只读加载、事件校验、动态业务解析与全库脚本发现
+│   ├── graph.py                    # 保留 linkId 的无向多重图与全事件内存更新
+│   ├── qos.py                      # 五项 QoS 配置复算、连通/无环/端点校验
+│   ├── path_search.py              # 独立拓扑搜索（支持可选剩余带宽约束，绝不读 service-paths.json）
+│   ├── capacity.py                 # P2 带宽预留账本、超载按优先级驱逐与版本化 CapacityController
+│   ├── replay.py                   # P1/P2 时间轴动态回放器与全库批量重放
+│   ├── verifier.py                 # P0 独立验收校验器（重算 QoS + SHA-256 核对）
+│   └── cli.py                      # 命令行入口（run-case / replay-script / replay-all）
+├── cases/
+│   └── tsv0001_link_degrade.json   # P0 教学测试夹具
+└── tests/
+    ├── test_qos.py                 # P0 QoS 复算基准、并行边、双向遍历与失败码测试
+    ├── test_tsv0001.py             # P0 TSV0001 闭环、禁读参考文件与 SEARCH_LIMITED 测试
+    ├── test_p1_replay.py           # P1 全事件类型回放、同秒恢复、node_move 与 150 脚本测试
+    └── test_p2_capacity.py         # P2 带宽争抢、版本过期拒绝、原子换路、降容驱逐与全业务测试
+```
+
+## P2 离线容量假设与 P4 联调核对点
+
+1. **按需求速率记账**：每条活跃业务按 `requirement.bandwidthBps` 占用沿途各跳带宽（实际 `servicesim-tx` 默认加约 3% 发送余量，P4 联调需以 `rx` 实测吞吐校准）。
+2. **两种容量口径供对照**：
+   - `undirected_shared`（默认保守口径）：同一 `linkId` 正反向业务共用总容量 `bandwidthBps`；
+   - `directional`（对齐随包 `netsim` 双出口分别 `tc` 整形实查）：同一 `linkId` 的 `(u->v)` 与 `(v->u)` 方向各自拥有 `bandwidthBps` 容量。
+3. **两种优先级策略供对照**：
+   - `priority_only`：所有业务统一按 `(-priority, serviceId)` 排序分配与重建；
+   - `test_first`：优先保障占客观分 40 分的 `test` 测试业务，再分配 `background` 背景业务。
+4. **待 P4 仿真联调确认事项**：双方向真实并发吞吐、背景业务是否允许主动调度、同源宿 IP 多业务是否共享底层转发流，以及 `node_move` 在线视距派生行为。
+
+## 后续阶段（P3–P4）
+
+- **P3**：基于 `CapacityController` 的 `find_paths` / `apply_path` 封装量化 LLM 工具调用闭环，在锁定用例集上对比纯规则与 LLM。
+- **P4**：接入官方仿真公开 HTTP API（`10100/api/open/v1`）、Docker 部署及接收端实测评分。

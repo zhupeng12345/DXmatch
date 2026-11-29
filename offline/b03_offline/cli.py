@@ -1,0 +1,492 @@
+"""B03 P0 离线闭环命令行入口。
+
+示例：
+    python -m b03_offline run-case --case tsv0001-link-degrade
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from .data_loader import (
+    CaseSpec,
+    DataValidationError,
+    find_project_root,
+    load_case_spec,
+    load_scenario,
+    resolve_case_path,
+)
+from .agents import (
+    DecisionBackend,
+    MockLLMBackend,
+    OpenAICompatibleLLMBackend,
+    RuleDecisionBackend,
+)
+from .benchmark import run_benchmark_suite
+from .capacity import (
+    CAPACITY_MODE_DIRECTIONAL,
+    CAPACITY_MODE_UNDIRECTED,
+    PRIORITY_POLICY_ONLY,
+    PRIORITY_POLICY_TEST_FIRST,
+)
+from .graph import NetworkGraph
+from .path_search import search_feasible_paths
+from .qos import evaluate_path
+from .replay import ReplayConfig, replay_all_offline_scripts, replay_script
+from .verifier import compute_source_hashes, verify_case_result
+from .web_server import run_web_server
+
+
+def execute_case(
+    case_spec: CaseSpec,
+    project_root: Path,
+    *,
+    max_candidates: int | None = None,
+    max_expansions: int | None = None,
+    max_hops: int | None = None,
+) -> dict[str, Any]:
+    """执行单个 P0 离线用例并返回完整的机器可读结果字典。"""
+    scenario_dir = (project_root / case_spec.scenario_dir).resolve()
+    scenario = load_scenario(scenario_dir, case_spec.script_file)
+
+    source_hashes_before = compute_source_hashes(
+        scenario.topology_path,
+        scenario.service_path,
+        scenario.script_path,
+    )
+
+    if scenario.scenario_id != case_spec.scenario_id:
+        raise DataValidationError(
+            f"场景 ID 不一致: 夹具={case_spec.scenario_id}, 拓扑文件={scenario.scenario_id}"
+        )
+    if case_spec.service_id not in scenario.services:
+        raise DataValidationError(f"业务 {case_spec.service_id} 不存在于 {scenario.service_path}")
+    if not (0 <= case_spec.event_index < len(scenario.events)):
+        raise DataValidationError(
+            f"事件下标越界: eventIndex={case_spec.event_index}, 总事件数={len(scenario.events)}"
+        )
+
+    event = scenario.events[case_spec.event_index]
+    if event.time != case_spec.expected_event_time_sec:
+        raise DataValidationError(
+            f"事件时刻不匹配: 预期 {case_spec.expected_event_time_sec}s，实际 {event.time}s"
+        )
+    modified_link_id = str(event.attrs.get("linkId", ""))
+    if modified_link_id != case_spec.expected_link_id:
+        raise DataValidationError(
+            f"事件目标链路不匹配: 预期 {case_spec.expected_link_id}，实际 {modified_link_id}"
+        )
+
+    service = scenario.services[case_spec.service_id]
+    pre_graph = NetworkGraph.from_scenario(scenario)
+
+    # 1. 事件前复算初始路径
+    pre_eval = evaluate_path(pre_graph, service, case_spec.initial_path_link_ids, require_simple=True)
+
+    # 2. 在内存副本上回放第 1 条事件（原 JSON 文件保持只读）
+    post_graph = pre_graph.clone()
+    link_change_diff = post_graph.apply_link_param_change(event)
+
+    # 3. 事件后重新评估旧路径
+    post_eval = evaluate_path(post_graph, service, case_spec.initial_path_link_ids, require_simple=True)
+    affected_by_event = modified_link_id in case_spec.initial_path_link_ids
+
+    # 4. 独立从拓扑搜索替代候选路径（不读取 service-paths.json）
+    eff_max_candidates = max_candidates if max_candidates is not None else case_spec.max_candidates
+    eff_max_expansions = max_expansions if max_expansions is not None else case_spec.max_expansions
+    eff_max_hops = max_hops if max_hops is not None else case_spec.max_hops
+
+    search_result = search_feasible_paths(
+        post_graph,
+        service,
+        max_candidates=eff_max_candidates,
+        max_expansions=eff_max_expansions,
+        max_hops=eff_max_hops,
+        transit_node_types=case_spec.transit_node_types,
+    )
+
+    # 5. 独立校验器复核
+    verification = verify_case_result(
+        case_spec=case_spec,
+        project_root=project_root,
+        search_result=search_result,
+        source_hashes_before=source_hashes_before,
+    )
+
+    # 构造清晰的机器可读结果
+    rel_topo = str(scenario.topology_path.relative_to(project_root))
+    rel_svc = str(scenario.service_path.relative_to(project_root))
+    rel_script = str(scenario.script_path.relative_to(project_root))
+
+    return {
+        "caseId": case_spec.case_id,
+        "title": case_spec.title,
+        "calculationScope": "single_service_nominal_config_only",
+        "scopeNotice": case_spec.scope_notice,
+        "scenario": {
+            "suiteId": case_spec.suite_id,
+            "scenarioId": case_spec.scenario_id,
+            "topologyFile": rel_topo,
+            "serviceFile": rel_svc,
+        },
+        "script": {
+            "scriptId": case_spec.script_id,
+            "scriptFile": rel_script,
+            "eventIndex": event.index,
+        },
+        "eventTimeSec": event.time,
+        "modifiedLinkId": modified_link_id,
+        "event": event.to_dict(),
+        "linkParamDiff": link_change_diff,
+        "affectedService": {
+            "serviceId": service.service_id,
+            "category": service.category,
+            "serviceType": service.service_type,
+            "srcNodeId": service.src_node_id,
+            "dstNodeId": service.dst_node_id,
+            "priority": service.priority,
+            "requirement": service.requirement.to_dict(),
+            "usesModifiedLink": affected_by_event,
+        },
+        "initialPath": {
+            "linkIds": list(case_spec.initial_path_link_ids),
+            "nodeIds": list(pre_eval.node_ids),
+            "assumption": case_spec.initial_path_assumption,
+        },
+        "oldPathPreEvent": pre_eval.to_dict(),
+        "oldPathPostEvent": post_eval.to_dict(),
+        "violatedMetrics": [v.to_dict() for v in post_eval.qos_violations],
+        "searchStatus": search_result.status,
+        "searchFailureReason": search_result.failure_reason,
+        "searchBudget": search_result.to_dict()["searchBudget"],
+        "alternativeCandidatePaths": [c.to_dict() for c in search_result.candidates],
+        "independentVerification": verification.to_dict(),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m b03_offline",
+        description="B03 通信网络资源管控离线最小闭环（P0：单业务配置复算与独立拓扑搜索）",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_cmd = subparsers.add_parser("run-case", help="运行指定的离线测试用例并输出 JSON 结果")
+    run_cmd.add_argument(
+        "--case",
+        required=True,
+        help="测试用例 ID（如 tsv0001-link-degrade）或用例 JSON 文件路径",
+    )
+    run_cmd.add_argument(
+        "--project-root",
+        default=None,
+        help="项目根目录路径（默认自动向上定位含 data/ 与 offline/ 的目录）",
+    )
+    run_cmd.add_argument(
+        "--max-candidates",
+        type=int,
+        default=None,
+        help="覆盖用例默认的最大候选路径数",
+    )
+    run_cmd.add_argument(
+        "--max-expansions",
+        type=int,
+        default=None,
+        help="覆盖用例默认的最大搜索状态扩展预算",
+    )
+    run_cmd.add_argument(
+        "--max-hops",
+        type=int,
+        default=None,
+        help="覆盖用例默认的最大允许跳数",
+    )
+    run_cmd.add_argument(
+        "--output",
+        default=None,
+        help="可选：将 JSON 结果同时写入指定文件路径（必须在 offline/ 目录下或临时路径）",
+    )
+    run_cmd.add_argument(
+        "--compact",
+        action="store_true",
+        help="以紧凑单行 JSON 输出（默认缩进美化输出）",
+    )
+
+    # P1: 单脚本动态时间轴回放
+    replay_cmd = subparsers.add_parser(
+        "replay-script",
+        help="P1：按时间顺序回放完整脚本（link_param_change/link_state/node_offline/service_adjust/node_move）",
+    )
+    replay_cmd.add_argument(
+        "--scenario",
+        required=True,
+        help="场景目录路径（如 data/data/scenarios/sce20261010-conf02/sce01）",
+    )
+    replay_cmd.add_argument(
+        "--script",
+        required=True,
+        help="脚本相对场景目录路径（如 scripts/script-08.json）",
+    )
+    replay_cmd.add_argument(
+        "--project-root",
+        default=None,
+        help="项目根目录路径（默认自动向上定位）",
+    )
+    replay_cmd.add_argument(
+        "--categories",
+        default="test",
+        help="跟踪的业务类别，逗号分隔：test、background 或 all（默认 test）",
+    )
+    replay_cmd.add_argument(
+        "--service-ids",
+        default=None,
+        help="可选：仅跟踪指定业务 ID，逗号分隔（如 TSV0001,TSV0007）",
+    )
+    replay_cmd.add_argument(
+        "--stop-at-sec",
+        type=int,
+        default=None,
+        help="可选：回放到指定秒数后停止",
+    )
+    replay_cmd.add_argument("--max-candidates", type=int, default=3, help="最大候选路径数（默认 3）")
+    replay_cmd.add_argument("--max-expansions", type=int, default=5000, help="搜索预算上限（默认 5000）")
+    replay_cmd.add_argument("--max-hops", type=int, default=16, help="最大允许跳数（默认 16）")
+    replay_cmd.add_argument(
+        "--enable-capacity",
+        action="store_true",
+        help="P2：启用多业务共享链路带宽预留账本与超载按优先级重建",
+    )
+    replay_cmd.add_argument(
+        "--capacity-mode",
+        choices=[CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL],
+        default=CAPACITY_MODE_UNDIRECTED,
+        help="P2 容量共享口径：undirected_shared（保守双向共扣，默认）或 directional（双出口分向计账）",
+    )
+    replay_cmd.add_argument(
+        "--priority-policy",
+        choices=[PRIORITY_POLICY_ONLY, PRIORITY_POLICY_TEST_FIRST],
+        default=PRIORITY_POLICY_ONLY,
+        help="优先级排序策略：priority_only（仅按 priority，默认）或 test_first（测试业务优先于背景业务）",
+    )
+    replay_cmd.add_argument("--summary-only", action="store_true", help="省略逐秒 ticks 详情，仅输出汇总")
+    replay_cmd.add_argument("--output", default=None, help="可选：将 JSON 结果写入文件")
+    replay_cmd.add_argument("--compact", action="store_true", help="紧凑单行 JSON 输出")
+
+    # P1/P2: 批量回放全部离线脚本（15 场景 × 10 脚本 = 150 条）
+    batch_cmd = subparsers.add_parser(
+        "replay-all",
+        help="P1/P2：批量回放离线数据集全部场景脚本（默认 15 场景 × 10 脚本 = 150 条）",
+    )
+    batch_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
+    batch_cmd.add_argument(
+        "--scenarios-root",
+        default="data/data/scenarios",
+        help="场景库根目录相对路径（默认 data/data/scenarios）",
+    )
+    batch_cmd.add_argument(
+        "--suites",
+        default=None,
+        help="可选：只跑指定套件，逗号分隔（如 sce20261010-conf02）",
+    )
+    batch_cmd.add_argument(
+        "--categories",
+        default="test",
+        help="跟踪的业务类别：test、background 或 all（默认 test）",
+    )
+    batch_cmd.add_argument("--max-expansions", type=int, default=5000, help="搜索预算上限（默认 5000）")
+    batch_cmd.add_argument("--max-hops", type=int, default=16, help="最大允许跳数（默认 16）")
+    batch_cmd.add_argument(
+        "--enable-capacity",
+        action="store_true",
+        help="P2：启用多业务共享链路带宽预留账本与超载按优先级重建",
+    )
+    batch_cmd.add_argument(
+        "--capacity-mode",
+        choices=[CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL],
+        default=CAPACITY_MODE_UNDIRECTED,
+        help="P2 容量共享口径：undirected_shared（默认）或 directional",
+    )
+    batch_cmd.add_argument(
+        "--priority-policy",
+        choices=[PRIORITY_POLICY_ONLY, PRIORITY_POLICY_TEST_FIRST],
+        default=PRIORITY_POLICY_ONLY,
+        help="优先级排序策略：priority_only（默认）或 test_first",
+    )
+    batch_cmd.add_argument("--output", default=None, help="可选：将汇总 JSON 写入文件")
+    batch_cmd.add_argument("--compact", action="store_true", help="紧凑单行 JSON 输出")
+
+    # P3: 双智能体与小模型同题自动评测（产出 trace.jsonl 与 summary.csv）
+    eval_cmd = subparsers.add_parser(
+        "eval-agents",
+        help="P3：在锁定用例集上对比纯规则基线与量化小模型（支持 OpenAI 兼容接口 / Ollama / vLLM / eval-litellm）",
+    )
+    eval_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
+    eval_cmd.add_argument(
+        "--cases",
+        default="offline/cases/p3_cases.jsonl",
+        help="锁定用例清单路径（默认 offline/cases/p3_cases.jsonl）",
+    )
+    eval_cmd.add_argument(
+        "--mode",
+        choices=["rule", "mock-llm", "llm", "rule-vs-mock", "rule-vs-llm"],
+        default="rule-vs-mock",
+        help="评测模式：rule / mock-llm / llm / rule-vs-mock / rule-vs-llm（默认 rule-vs-mock）",
+    )
+    eval_cmd.add_argument(
+        "--base-url",
+        default="http://127.0.0.1:11434/v1",
+        help="OpenAI 兼容接口地址（Ollama 默认 http://127.0.0.1:11434/v1，vLLM 常用 http://127.0.0.1:8000/v1，测评代理 http://127.0.0.1:10110/v1）",
+    )
+    eval_cmd.add_argument("--model", default="qwen2.5:3b", help="模型名称（如 qwen2.5:3b / Qwen2.5-7B-Instruct-AWQ）")
+    eval_cmd.add_argument("--api-key", default="sk-aieval-default-master-key", help="Bearer 密钥（本地无鉴权时可留默认或传空串）")
+    eval_cmd.add_argument("--timeout", type=float, default=45.0, help="单次模型请求超时秒数（默认 45）")
+    eval_cmd.add_argument("--max-rounds", type=int, default=12, help="单用例最大工具对话轮次（默认 12）")
+    eval_cmd.add_argument("--splits", default=None, help="可选：只跑指定划分，逗号分隔（dev,val,holdout）")
+    eval_cmd.add_argument("--out-dir", default="offline/runs/p3_latest", help="导出 trace.jsonl 与 summary.csv 的目录")
+    eval_cmd.add_argument("--output", default=None, help="可选：将汇总 JSON 另存路径")
+    eval_cmd.add_argument("--compact", action="store_true", help="紧凑单行 JSON 输出")
+
+    # Web 沙盘服务（awesome-design-md Linear Dark / Vercel Light 风格）
+    serve_cmd = subparsers.add_parser(
+        "serve",
+        help="启动 B03 离线可视化推演沙盘网页服务（Linear Dark / Vercel Light 风格）",
+    )
+    serve_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
+    serve_cmd.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    serve_cmd.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    return parser
+
+
+def _emit_json(payload: dict[str, Any], *, output_path: str | None, compact: bool) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=None if compact else 2)
+    if output_path:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+    print(text)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        project_root = (
+            Path(args.project_root).resolve() if args.project_root else find_project_root()
+        )
+        if args.command == "run-case":
+            case_path = resolve_case_path(args.case, project_root)
+            case_spec = load_case_spec(case_path)
+            result = execute_case(
+                case_spec,
+                project_root,
+                max_candidates=args.max_candidates,
+                max_expansions=args.max_expansions,
+                max_hops=args.max_hops,
+            )
+            _emit_json(result, output_path=args.output, compact=args.compact)
+            return 0 if result["independentVerification"]["passed"] else 1
+
+        if args.command == "replay-script":
+            scenario_path = Path(args.scenario)
+            if not scenario_path.is_absolute():
+                scenario_path = (project_root / scenario_path).resolve()
+            cats = tuple(c.strip() for c in args.categories.split(",") if c.strip())
+            sids = (
+                tuple(s.strip() for s in args.service_ids.split(",") if s.strip())
+                if args.service_ids
+                else None
+            )
+            cfg = ReplayConfig(
+                categories=cats,
+                service_ids=sids,
+                stop_at_time_sec=args.stop_at_sec,
+                max_candidates=args.max_candidates,
+                max_expansions=args.max_expansions,
+                max_hops=args.max_hops,
+                include_tick_traces=not args.summary_only,
+                enable_capacity=args.enable_capacity,
+                capacity_mode=args.capacity_mode,
+                priority_policy=args.priority_policy,
+            )
+            result = replay_script(scenario_path, args.script, config=cfg)
+            _emit_json(result, output_path=args.output, compact=args.compact)
+            return 0 if result["independentVerification"]["passed"] else 1
+
+        if args.command == "replay-all":
+            cats = tuple(c.strip() for c in args.categories.split(",") if c.strip())
+            suite_filter = (
+                {s.strip() for s in args.suites.split(",") if s.strip()}
+                if args.suites
+                else None
+            )
+            result = replay_all_offline_scripts(
+                project_root,
+                scenarios_root_rel=args.scenarios_root,
+                suite_filter=suite_filter,
+                categories=cats,
+                max_expansions=args.max_expansions,
+                max_hops=args.max_hops,
+                enable_capacity=args.enable_capacity,
+                capacity_mode=args.capacity_mode,
+                priority_policy=args.priority_policy,
+            )
+            _emit_json(result, output_path=args.output, compact=args.compact)
+            return 0 if result["allPassed"] else 1
+
+        if args.command == "eval-agents":
+            cases_path = Path(args.cases)
+            if not cases_path.is_absolute():
+                cases_path = (project_root / cases_path).resolve()
+            out_dir = Path(args.out_dir) if args.out_dir else None
+            if out_dir is not None and not out_dir.is_absolute():
+                out_dir = (project_root / out_dir).resolve()
+            split_filter = (
+                {s.strip() for s in args.splits.split(",") if s.strip()}
+                if args.splits
+                else None
+            )
+
+            backends: list[DecisionBackend] = []
+            if args.mode in {"rule", "rule-vs-mock", "rule-vs-llm"}:
+                backends.append(RuleDecisionBackend())
+            if args.mode in {"mock-llm", "rule-vs-mock"}:
+                backends.append(MockLLMBackend())
+            if args.mode in {"llm", "rule-vs-llm"}:
+                backends.append(
+                    OpenAICompatibleLLMBackend(
+                        base_url=args.base_url,
+                        model=args.model,
+                        api_key=args.api_key,
+                        timeout_sec=args.timeout,
+                        max_rounds=args.max_rounds,
+                    )
+                )
+
+            result = run_benchmark_suite(
+                project_root,
+                cases_path=cases_path,
+                backends=backends,
+                out_dir=out_dir,
+                split_filter=split_filter,
+            )
+            _emit_json(result, output_path=args.output, compact=args.compact)
+            all_ok = all(agg["passedCases"] == agg["totalCases"] for agg in result["aggregates"].values())
+            return 0 if all_ok else 1
+
+        if args.command == "serve":
+            run_web_server(project_root, host=args.host, port=args.port)
+            return 0
+    except DataValidationError as exc:
+        err_payload = {"error": "DATA_VALIDATION_ERROR", "message": str(exc)}
+        print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

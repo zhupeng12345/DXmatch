@@ -1,0 +1,168 @@
+# B03 团队任务大纲与分支协作手册
+
+这份文档用来统一全队节奏：**谁做什么、开什么分支、先做基础闭环还是后做优化、改完怎么和 `main` 同步**，全部写在这里。
+
+---
+
+## 一、总进度总览
+
+- [x] **M0（已完成）**：单业务算路与 5 项 QoS 复算闭环（P0）
+- [x] **M1（已完成）**：150 套脚本全量动态时间轴回放（P1，150/150 PASS）
+- [x] **M2（已完成）**：多业务共享链路带宽账本与优先级驱逐控制（P2，50/50 PASS）
+- [x] **M3（已完成）**：双智能体 A2A 框架 + 硬守门 + `Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB，32/32 = 100%）+ 可视化沙盘
+- [ ] **M4（当前最优先）**：**比赛最基础闭环**（官方在线仿真对接 + 模型服务化 + 兜底回退 + 首份真分 + 初版报告）
+- [ ] **M5（闭环后冲高分）**：**深度优化迭代**（`rx` 实测校准 + 调度防抖 + 极限小模型二轮微调 + 长时序压测 + 答辩展示）
+
+---
+
+## 二、阶段 M4：先把「比赛最基础闭环」跑通（当前优先！）
+
+> 目标：在最短时间内把离线已经验证好的能力接到**官方仿真环境**里，跑出**第一份真实官方分数**，拿到一份保底可交卷的完整系统。
+
+### 任务 M4-1：本地轻量化推理服务封装（`llama-server` / OpenAI 网关）
+- **推荐分支**：`main`（队长主线）或 `feat/llm-serving`
+- **做什么**：
+  - 用 `llama-server`（或官方评测指定的 `eval-litellm` / Ollama 兼容方式）把 941 MB 的 `qwen2.5-1.5b-b03-sft-q4_k_m.gguf` 跑成常驻 OpenAI 兼容服务；
+  - 写一键启动脚本 `offline/scripts/serve_sft_1_5b.sh` 与健康检查脚本，验证 `eval-agents --mode rule-vs-llm --base-url http://127.0.0.1:8080/v1` 在 32 题上稳定 100%，并记录单次热态延迟（目标 < 300ms）。
+- **主要改动文件**：`offline/scripts/`、`offline/b03_offline/agents.py`
+- **验收标准**：通过 HTTP API 跑完 `locked_8` + `holdout_24` = 32/32 PASS，单次平均延迟 < 500ms。
+
+### 任务 M4-2：官方仿真环境薄适配层（Online Adapter）
+- **推荐分支**：`feat/online-adapter`
+- **做什么**：
+  - 阅读 `data/仿真环境-参赛包/doc/仿真软件接口.md` 与 `simulator/docker/eval/readme.md`；
+  - 在 `offline/b03_offline/online_adapter.py` 中新建适配器：
+    - 从 `10100/api/open/v1` 拉取实时拓扑、业务、链路与接收端状态，转换成我们现有 `NetworkGraph` / `CapacityController` 数据结构；
+    - 把 `ResCtlAgent` 决策出的路径调用官方接口下发；
+    - 记录完整的在线调用日志（请求/回执/耗时/实测 `rx`）。
+- **主要改动文件**：新建 `offline/b03_offline/online_adapter.py`、`offline/b03_offline/cli.py`（新增 `run-online` 子命令）
+- **验收标准**：在官方 Docker 仿真器中跑通至少 1 条完整测试脚本，路径成功下发且无报错，拿到首份真实 `rx` 评分。
+
+### 任务 M4-3：在线容错与超时自动降级兜底
+- **推荐分支**：`feat/online-fallback`（可与 M4-2 合并推进）
+- **做什么**：
+  - 给 `ResCtlAgent` 增加请求超时限制（如 2–3 秒）、重试上限、以及 **LLM 异常/超时自动降级到 `RuleDecisionBackend`** 的双保险机制；
+  - 写对应的单元测试模拟“模型超时 / 断网 / 返回乱码”，确认业务依然能正确切换且 0 非法变更。
+- **主要改动文件**：`offline/b03_offline/agents.py`、`offline/tests/test_p3_agents.py`
+- **验收标准**：故障注入测试 100% 通过，32+ 单元测试全绿。
+
+### 任务 M4-4：初版参赛文档搭框架
+- **推荐分支**：`docs/competition-reports`
+- **做什么**：
+  - 对照 `赛题/` 中的两份官方 Word 模板（《智能体设计方案》《智能体实验结果分析报告》），先在 `offline/docs/` 下用 Markdown 写好初版内容框架：
+    - 系统双智能体架构图与 A2A 交互协议；
+    - 硬守门机制与容量账本设计；
+    - 已有的 5 路模型离线对比表与 150 脚本回放统计（预留在线真实得分填入位置）。
+- **主要改动文件**：新建 `offline/docs/design_plan.md`、`offline/docs/experiment_report.md`
+- **验收标准**：章节与官方模板逐条对齐，图表数据全部来自 `offline/reports/` 实测文件，无任何编造数字。
+
+---
+
+## 三、阶段 M5：基础闭环跑通后，如何一步步优化冲高分？
+
+> 等 M4 拿到第一份真实官方分数后，再逐项推进以下高收益优化（每改一项都对比改前/改后官方分）：
+
+### 优化 M5-1：在线 `rx` 实测校准与主动重路由（业务分核心提分项）
+- **推荐分支**：`feat/rx-calibration`
+- **做什么**：
+  - 根据官方仿真真机实测结果，校准离线假设与在线环境的差异：
+    1. 带宽安全余量（应对 `servicesim-tx` 默认 ~3% 发送余量）；
+    2. 实测双方向真实并发吞吐（定最终采用 `undirected_shared` 还是 `directional`）；
+    3. `node_move` 引发的在线真实视距/断链行为；
+    4. 增加 **“配置未变但 `rx` 实测连续超限”** 的主动告警与重路由触发器。
+- **验收标准**：同一套在线脚本对比 M4 基础版，实测业务达标率与客观分明显提升。
+
+### 优化 M5-2：调度策略防抖与高优保底增强
+- **推荐分支**：`feat/scheduler-tuning`
+- **做什么**：
+  - 优化 `priority_only` vs `test_first` 策略参数，确保高权重测试业务优先拿到低时延/低误码优质路径；
+  - 增加换路防抖冷却窗口，避免短时抖动引发频繁切路丢包；
+  - 链路恢复后只对“挂起业务”或“明显劣化业务”回切，避免无谓打断健康流。
+- **验收标准**：全量 150 脚本压测无死循环、无超容，无效换路次数下降，在线抖动与丢包降低。
+
+### 优化 M5-3：长时序（0–1800s）全链路压测 + 模型二次瘦身冲极限分
+- **推荐分支**：`feat/model-v2-sft`
+- **做什么**：
+  - 用当前 941 MB `1.5B-SFT-Q4_K_M` 跑高难长时序脚本（多链路故障并发 + 容量驱逐 + 恢复回切），收集失败或低效轨迹（Hard Negative Mining）；
+  - 用困难样本做第二轮 LoRA 精调，并做轻量化消融实验：
+    - `Qwen2.5-1.5B-B03-SFT-Q4_K_M`（~0.92 GiB）
+    - `Qwen2.5-1.5B-B03-SFT-Q3_K_M`（~0.75 GiB）
+    - `Qwen2.5-0.5B-B03-SFT-Q4_K_M`（~0.45 GiB）
+  - 选出「**业务分不掉点 + 模型体积最小**」的最优提交版本。
+- **验收标准**：长时序压测零非法变更，输出完整的模型体积 vs 准确率 vs 延迟帕累托前沿表。
+
+### 优化 M5-4：Web 演示沙盘接入真实 1.5B LLM（答辩加分项）
+- **推荐分支**：`feat/web-llm-demo`
+- **做什么**：
+  - 在 `offline/web/index.html` 与 `offline/b03_offline/web_server.py` 中增加「规则引擎 vs 真实 1.5B-SFT 模型」切换开关；
+  - 实时展示模型发出的工具调用过程、推理耗时、Token 消耗与五路对比图表，用于录制答辩演示视频。
+- **验收标准**：网页端一键切换顺畅，无后端服务时优雅提示并可无缝切回规则引擎。
+
+---
+
+## 四、团队 Git 分支协作手册（直接照着敲命令）
+
+> 分工模式：**队长维护 `main` 主线，队友各自开分支开发，定期从 `main` 同步，做完一个功能就合并回 `main`。**
+
+### 1. 队友第一次拉代码并建自己的分支
+
+```bash
+git clone https://github.com/zhupeng12345/DXmatch.git
+cd DXmatch
+# 确认当前在 main 且最新
+git checkout main
+git pull origin main
+
+# 切一个自己任务的功能分支（举例：做在线适配）
+git checkout -b feat/online-adapter
+```
+
+### 2. 开发过程中：如何把队长 `main` 的最新改动同步到自己分支？
+
+队长更新了 `main` 后，队友先提交或暂存自己当前改动，再执行：
+
+```bash
+# 1) 把远端最新 main 拉下来
+git fetch origin main
+
+# 2) 把最新 main 合并到自己当前分支（推荐 merge，对新手最安全）
+git merge origin/main
+
+# 3) 如果有冲突，解决冲突后跑一遍单测确认没破坏任何功能
+cd offline && python3 -m unittest discover -s tests -v && cd ..
+```
+
+### 3. 功能做完：推送分支并发起合并
+
+```bash
+# 提交前务必先跑单元测试！
+cd offline && python3 -m unittest discover -s tests -v && cd ..
+
+# 检查 git status，确认没有把 data/、runs/、大权重误加进去
+git status
+
+git add offline/...
+git commit -m "feat: add online simulator adapter for M4-2"
+git push -u origin feat/online-adapter
+```
+
+推上去后，在 GitHub 网页点 **Pull Request (`feat/online-adapter` → `main`)**，队长复核并确认单测通过后合并进 `main`。
+
+### 4. 队长合并队友分支到 `main` 的快捷命令（或直接在 GitHub 点 Merge PR）
+
+```bash
+git checkout main
+git pull origin main
+git merge --no-ff origin/feat/online-adapter
+cd offline && python3 -m unittest discover -s tests -v && cd ..
+git push origin main
+```
+
+---
+
+## 五、防踩坑铁律（全员必看）
+
+1. **绝不修改 `data/` 与 `赛题/` 目录里的任何官方文件**，所有开发只放在 `offline/`（文档可放在 `README.md` / `TASKS.md` / `offline/docs/`）。
+2. **绝不提交大文件**（数据集、`.gguf`、`.safetensors`、`offline/runs/`），提交前一定看一眼 `git status`。
+3. **小步提交、先跑单测**：每个 PR 只做一件明确的事，合并进 `main` 前必须通过 `python3 -m unittest discover -s tests -v`。
+4. **严格区分两种指标**：离线配置复算结果写明「离线仿真复算」，只有官方 Docker 仿真器跑出来的才叫「在线实测 `rx` / 官方评分」。

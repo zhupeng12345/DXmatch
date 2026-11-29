@@ -1,0 +1,34 @@
+# 官方大体积数据集与赛题原包（仅保留在本地，不上传 GitHub）
+data/
+赛题/
+
+# 运行中间产物、训练轨迹与大体积模型权重
+offline/runs/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# 日志与系统/编辑器临时文件
+*.log
+.env
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

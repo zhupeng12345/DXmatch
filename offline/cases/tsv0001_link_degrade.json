@@ -1,0 +1,31 @@
+{
+  "caseId": "tsv0001-link-degrade",
+  "title": "TSV0001 第 180 秒 L00003 误码劣化单业务离线闭环（P0）",
+  "suiteId": "sce20261010-conf02",
+  "scenarioId": "sce01",
+  "scriptId": "script-01",
+  "scenarioDir": "data/data/scenarios/sce20261010-conf02/sce01",
+  "scriptFile": "scripts/script-01.json",
+  "eventIndex": 0,
+  "expectedEventTimeSec": 180,
+  "expectedLinkId": "L00003",
+  "serviceId": "TSV0001",
+  "initialPathLinkIds": [
+    "L00021",
+    "L00005",
+    "L00008",
+    "L00003",
+    "L00002",
+    "L00029"
+  ],
+  "initialPathAssumption": "测试夹具显式假设 TSV0001 初始采用独立包参考候选 3（L00021→L00005→L00008→L00003→L00002→L00029），仅用于构造可复现教学闭环，不代表仿真器运行期实际所选路径。",
+  "scopeNotice": "本用例仅做单业务配置参数复算（不模拟其他背景业务负载），结果不代表在线控制面回执、接收端实测指标或官方比赛得分。",
+  "searchConfig": {
+    "maxCandidates": 3,
+    "maxExpansions": 5000,
+    "maxHops": 12,
+    "transitNodeTypes": [
+      "ground"
+    ]
+  }
+}

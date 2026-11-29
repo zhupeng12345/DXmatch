@@ -1,0 +1,542 @@
+"""P2 多业务共享链路带宽预留账本、超容按优先级重建与版本化路径提交控制。
+
+明确的离线容量记账假设（均在输出中显式声明，便于 P4 与在线 rx 实测对照）：
+1. 每条活跃业务按 `requirement.bandwidthBps` 在其路径的每条链路上记账预留带宽；
+2. 支持两种容量共享口径：
+   - `undirected_shared`（默认保守口径）：同一 `linkId` 两个方向的业务共同扣除该链路的 `bandwidthBps`；
+   - `directional`（对齐随包 netsim 双出口分别整形实查）：同一 `linkId` 的正反向出口 `(u->v)` 与 `(v->u)` 各自拥有 `bandwidthBps` 容量，同向业务共用该方向出口容量；
+3. 换路时执行原子校验与预留切换：对同一业务新旧路径共用的链路只记一次，校验失败时旧状态与旧预留保持不变；
+4. 候选与状态版本 `stateVersion` 绑定，`apply_path` 携带 `requestId` 幂等，过期候选返回 `stale_candidate` 拒绝修改。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from .data_loader import Service
+from .graph import NetworkGraph
+from .path_search import SEARCH_STATUS_FOUND, SearchResult, search_feasible_paths
+from .qos import evaluate_path
+
+CAPACITY_MODE_UNDIRECTED = "undirected_shared"
+CAPACITY_MODE_DIRECTIONAL = "directional"
+VALID_CAPACITY_MODES = {CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL}
+
+PRIORITY_POLICY_ONLY = "priority_only"
+PRIORITY_POLICY_TEST_FIRST = "test_first"
+VALID_PRIORITY_POLICIES = {PRIORITY_POLICY_ONLY, PRIORITY_POLICY_TEST_FIRST}
+
+SlotKey = tuple[str, str, str]  # (linkId, fromNode, toNode) 或 undirected 时 (linkId, "*", "*")
+
+
+def make_slot_key(link_id: str, from_node: str, to_node: str, capacity_mode: str) -> SlotKey:
+    if capacity_mode == CAPACITY_MODE_DIRECTIONAL:
+        return (link_id, from_node, to_node)
+    return (link_id, "*", "*")
+
+
+def service_priority_key(service: Service, priority_policy: str) -> tuple[int, int, str]:
+    """返回可排序的优先级元组（值越小越优先）。"""
+    if priority_policy == PRIORITY_POLICY_TEST_FIRST:
+        cat_rank = 0 if service.category == "test" else 1
+        return (cat_rank, -service.priority, service.service_id)
+    return (0, -service.priority, service.service_id)
+
+
+def path_directed_hops(
+    link_ids: Sequence[str],
+    node_ids: Sequence[str],
+) -> list[tuple[str, str, str]]:
+    if len(node_ids) != len(link_ids) + 1:
+        raise ValueError(f"节点序列长度 ({len(node_ids)}) 与链路序列长度 ({len(link_ids)}) 不匹配")
+    return [(link_ids[i], node_ids[i], node_ids[i + 1]) for i in range(len(link_ids))]
+
+
+class CapacityLedger:
+    """多业务共享链路带宽预留账本。"""
+
+    def __init__(self, capacity_mode: str = CAPACITY_MODE_UNDIRECTED) -> None:
+        if capacity_mode not in VALID_CAPACITY_MODES:
+            raise ValueError(f"不支持的容量口径: {capacity_mode!r}，可选 {sorted(VALID_CAPACITY_MODES)}")
+        self.capacity_mode = capacity_mode
+        # slot_key -> {service_id: reserved_bps}
+        self._slot_reservations: dict[SlotKey, dict[str, int]] = {}
+        # service_id -> (slot_keys, reserved_bps)
+        self._service_slots: dict[str, tuple[tuple[SlotKey, ...], int]] = {}
+
+    def reserved_on_slot(self, slot: SlotKey, *, exclude_service_id: str | None = None) -> int:
+        bucket = self._slot_reservations.get(slot)
+        if not bucket:
+            return 0
+        if exclude_service_id is None:
+            return sum(bucket.values())
+        return sum(bw for sid, bw in bucket.items() if sid != exclude_service_id)
+
+    def available_bandwidth(
+        self,
+        graph: NetworkGraph,
+        link_id: str,
+        from_node: str,
+        to_node: str,
+        *,
+        exclude_service_id: str | None = None,
+    ) -> int:
+        link = graph.links[link_id]
+        slot = make_slot_key(link_id, from_node, to_node, self.capacity_mode)
+        used = self.reserved_on_slot(slot, exclude_service_id=exclude_service_id)
+        return link.params.bandwidth_bps - used
+
+    def make_available_bw_fn(
+        self,
+        graph: NetworkGraph,
+        *,
+        exclude_service_id: str | None = None,
+    ) -> Callable[[str, str, str], int]:
+        def _fn(link_id: str, from_node: str, to_node: str) -> int:
+            return self.available_bandwidth(
+                graph,
+                link_id,
+                from_node,
+                to_node,
+                exclude_service_id=exclude_service_id,
+            )
+
+        return _fn
+
+    def check_path_capacity(
+        self,
+        graph: NetworkGraph,
+        service: Service,
+        link_ids: Sequence[str],
+        node_ids: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        """检查新路径每一跳剩余带宽（排除自身旧预留，共用链路只记一次）。"""
+        needed = service.requirement.bandwidth_bps
+        shortfalls: list[dict[str, Any]] = []
+        seen_slots: set[SlotKey] = set()
+        for lid, u, v in path_directed_hops(link_ids, node_ids):
+            slot = make_slot_key(lid, u, v, self.capacity_mode)
+            if slot in seen_slots:
+                continue
+            seen_slots.add(slot)
+            avail = self.available_bandwidth(
+                graph,
+                lid,
+                u,
+                v,
+                exclude_service_id=service.service_id,
+            )
+            if avail < needed:
+                shortfalls.append(
+                    {
+                        "linkId": lid,
+                        "direction": f"{u}->{v}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+                        "linkCapacityBps": graph.links[lid].params.bandwidth_bps,
+                        "availableBps": avail,
+                        "requiredBps": needed,
+                    }
+                )
+        return shortfalls
+
+    def reserve_path(
+        self,
+        graph: NetworkGraph,
+        service: Service,
+        link_ids: Sequence[str],
+        node_ids: Sequence[str],
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """原子校验并更新业务预留：失败时不改动旧预留，成功时共用链路只记一次。"""
+        shortfalls = self.check_path_capacity(graph, service, link_ids, node_ids)
+        if shortfalls:
+            return False, shortfalls
+
+        # 通过校验后再释放旧预留并写入新预留
+        self.release(service.service_id)
+        hops = path_directed_hops(link_ids, node_ids)
+        slots: list[SlotKey] = []
+        bw = service.requirement.bandwidth_bps
+        for lid, u, v in hops:
+            slot = make_slot_key(lid, u, v, self.capacity_mode)
+            if slot not in slots:
+                slots.append(slot)
+                self._slot_reservations.setdefault(slot, {})[service.service_id] = bw
+        self._service_slots[service.service_id] = (tuple(slots), bw)
+        return True, []
+
+    def release(self, service_id: str) -> None:
+        entry = self._service_slots.pop(service_id, None)
+        if entry is None:
+            return
+        slots, _ = entry
+        for slot in slots:
+            bucket = self._slot_reservations.get(slot)
+            if bucket is not None:
+                bucket.pop(service_id, None)
+                if not bucket:
+                    self._slot_reservations.pop(slot, None)
+
+    def find_overloaded_slots(self, graph: NetworkGraph) -> list[dict[str, Any]]:
+        """查找所有已预留带宽超过当前链路容量的链路槽位。"""
+        overloaded: list[dict[str, Any]] = []
+        for slot in sorted(self._slot_reservations.keys()):
+            lid, u, v = slot
+            link = graph.links.get(lid)
+            if link is None or link.status != "up":
+                continue
+            bucket = self._slot_reservations[slot]
+            used = sum(bucket.values())
+            cap = link.params.bandwidth_bps
+            if used > cap:
+                overloaded.append(
+                    {
+                        "slot": slot,
+                        "linkId": lid,
+                        "direction": f"{u}->{v}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+                        "capacityBps": cap,
+                        "usedBps": used,
+                        "excessBps": used - cap,
+                        "serviceIds": sorted(bucket.keys()),
+                    }
+                )
+        return overloaded
+
+    def evict_overloaded_services(
+        self,
+        graph: NetworkGraph,
+        services: dict[str, Service],
+        *,
+        priority_policy: str = PRIORITY_POLICY_ONLY,
+    ) -> list[dict[str, Any]]:
+        """链路降容超载时，按优先级保留高优业务，逐出装不下的低优业务并返回驱逐记录。"""
+        evictions: list[dict[str, Any]] = []
+        while True:
+            overloaded = self.find_overloaded_slots(graph)
+            if not overloaded:
+                break
+            # 每次处理字典序第一个超载槽位，按优先级从高到低保留，放不下的逐出
+            slot_info = overloaded[0]
+            slot: SlotKey = slot_info["slot"]
+            cap = slot_info["capacityBps"]
+            lid = slot_info["linkId"]
+            direction = slot_info["direction"]
+            bucket = dict(self._slot_reservations.get(slot, {}))
+
+            ordered_sids = sorted(
+                bucket.keys(),
+                key=lambda sid: service_priority_key(services[sid], priority_policy),
+            )
+            running_used = 0
+            for sid in ordered_sids:
+                bw = bucket[sid]
+                if running_used + bw <= cap:
+                    running_used += bw
+                else:
+                    self.release(sid)
+                    evictions.append(
+                        {
+                            "serviceId": sid,
+                            "priority": services[sid].priority,
+                            "category": services[sid].category,
+                            "overloadedLinkId": lid,
+                            "direction": direction,
+                            "linkCapacityBps": cap,
+                            "serviceBandwidthBps": bw,
+                            "reason": (
+                                f"CAPACITY_OVERLOAD: 链路 {lid} ({direction}) 容量降至 {cap} bps，"
+                                f"按优先级重建预留时需释放 {sid} ({bw} bps)"
+                            ),
+                        }
+                    )
+        return evictions
+
+    def utilization_summary(self, graph: NetworkGraph) -> dict[str, Any]:
+        """汇总当前各链路预留带宽利用率与峰值，供诊断与对比。"""
+        slot_usages: list[dict[str, Any]] = []
+        max_util = 0.0
+        oversubscribed_count = 0
+        for slot in sorted(self._slot_reservations.keys()):
+            lid, u, v = slot
+            cap = graph.links[lid].params.bandwidth_bps
+            used = sum(self._slot_reservations[slot].values())
+            util = used / cap if cap > 0 else 0.0
+            if util > max_util:
+                max_util = util
+            if used > cap:
+                oversubscribed_count += 1
+            slot_usages.append(
+                {
+                    "linkId": lid,
+                    "direction": f"{u}->{v}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+                    "capacityBps": cap,
+                    "reservedBps": used,
+                    "remainingBps": cap - used,
+                    "utilization": round(util, 6),
+                    "serviceCount": len(self._slot_reservations[slot]),
+                }
+            )
+        slot_usages.sort(key=lambda x: (-x["utilization"], x["linkId"], x["direction"]))
+        return {
+            "capacityMode": self.capacity_mode,
+            "activeReservedSlots": len(slot_usages),
+            "oversubscribedSlots": oversubscribed_count,
+            "maxUtilization": round(max_util, 6),
+            "topUtilizedSlots": slot_usages[:10],
+        }
+
+    def independent_verify(
+        self,
+        graph: NetworkGraph,
+        services: dict[str, Service],
+        active_paths: dict[str, tuple[str, ...] | None],
+        active_nodes: dict[str, tuple[str, ...]],
+    ) -> dict[str, Any]:
+        """不信任账本内部缓存，从 active_paths 独立重算全网预留并核对零超容与账本一致。"""
+        recomputed: dict[SlotKey, dict[str, int]] = {}
+        for sid, link_ids in sorted(active_paths.items()):
+            if not link_ids:
+                continue
+            node_ids = active_nodes.get(sid, ())
+            bw = services[sid].requirement.bandwidth_bps
+            seen: set[SlotKey] = set()
+            for lid, u, v in path_directed_hops(link_ids, node_ids):
+                slot = make_slot_key(lid, u, v, self.capacity_mode)
+                if slot in seen:
+                    continue
+                seen.add(slot)
+                recomputed.setdefault(slot, {})[sid] = bw
+
+        oversubscribed: list[dict[str, Any]] = []
+        for slot, bucket in sorted(recomputed.items()):
+            lid, u, v = slot
+            cap = graph.links[lid].params.bandwidth_bps
+            used = sum(bucket.values())
+            if used > cap:
+                oversubscribed.append(
+                    {
+                        "linkId": lid,
+                        "direction": f"{u}->{v}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+                        "capacityBps": cap,
+                        "usedBps": used,
+                    }
+                )
+
+        ledger_consistent = recomputed == self._slot_reservations
+        passed = (len(oversubscribed) == 0) and ledger_consistent
+        return {
+            "passed": passed,
+            "capacityMode": self.capacity_mode,
+            "oversubscribedSlots": oversubscribed,
+            "ledgerMatchesActivePaths": ledger_consistent,
+        }
+
+
+@dataclass(frozen=True)
+class StoredCandidate:
+    candidate_id: str
+    service_id: str
+    state_version: int
+    link_ids: tuple[str, ...]
+    node_ids: tuple[str, ...]
+    metrics: dict[str, Any]
+
+
+class CapacityController:
+    """带 stateVersion 与 requestId 幂等保护的最小工具控制器（衔接 P2 争抢测试与 P3 LLM 工具）。"""
+
+    def __init__(
+        self,
+        graph: NetworkGraph,
+        services: dict[str, Service],
+        *,
+        capacity_mode: str = CAPACITY_MODE_UNDIRECTED,
+        priority_policy: str = PRIORITY_POLICY_ONLY,
+        transit_node_types: Sequence[str] | None = ("ground",),
+        max_candidates: int = 3,
+        max_expansions: int = 5000,
+        max_hops: int = 16,
+    ) -> None:
+        self.graph = graph
+        self.services = dict(services)
+        self.capacity_mode = capacity_mode
+        self.priority_policy = priority_policy
+        self.transit_node_types = tuple(transit_node_types) if transit_node_types else ()
+        self.max_candidates = max_candidates
+        self.max_expansions = max_expansions
+        self.max_hops = max_hops
+
+        self.ledger = CapacityLedger(capacity_mode=capacity_mode)
+        self.active_paths: dict[str, tuple[str, ...] | None] = {sid: None for sid in self.services}
+        self.active_nodes: dict[str, tuple[str, ...]] = {sid: () for sid in self.services}
+        self.state_version: int = 1
+        self._candidate_seq: int = 0
+        self._candidates: dict[str, StoredCandidate] = {}
+        self._receipts: dict[str, dict[str, Any]] = {}
+
+    def bump_state_version(self) -> int:
+        self.state_version += 1
+        return self.state_version
+
+    def find_paths(self, service_id: str) -> dict[str, Any]:
+        """查询业务当前状态、超限项与当前剩余容量下的可行候选（绑定 stateVersion）。"""
+        if service_id not in self.services:
+            return {"ok": False, "error": "SERVICE_NOT_FOUND", "message": f"未知业务: {service_id}"}
+        svc = self.services[service_id]
+        cur_links = self.active_paths.get(service_id)
+        current_eval = (
+            evaluate_path(self.graph, svc, cur_links, require_simple=True).to_dict()
+            if cur_links
+            else None
+        )
+
+        avail_fn = self.ledger.make_available_bw_fn(self.graph, exclude_service_id=service_id)
+        search_res: SearchResult = search_feasible_paths(
+            self.graph,
+            svc,
+            max_candidates=self.max_candidates,
+            max_expansions=self.max_expansions,
+            max_hops=self.max_hops,
+            transit_node_types=self.transit_node_types,
+            available_bw_fn=avail_fn,
+        )
+
+        issued: list[dict[str, Any]] = []
+        if search_res.status == SEARCH_STATUS_FOUND:
+            for cand in search_res.candidates:
+                self._candidate_seq += 1
+                cid = f"cand-{self.state_version}-{self._candidate_seq:04d}"
+                metrics_dict = cand.evaluation.metrics.to_dict() if cand.evaluation.metrics else {}
+                stored = StoredCandidate(
+                    candidate_id=cid,
+                    service_id=service_id,
+                    state_version=self.state_version,
+                    link_ids=cand.evaluation.link_ids,
+                    node_ids=cand.evaluation.node_ids,
+                    metrics=metrics_dict,
+                )
+                self._candidates[cid] = stored
+                issued.append(
+                    {
+                        "candidateId": cid,
+                        "rank": cand.rank,
+                        "stateVersion": self.state_version,
+                        "linkIds": list(stored.link_ids),
+                        "nodeIds": list(stored.node_ids),
+                        "metrics": metrics_dict,
+                    }
+                )
+
+        return {
+            "ok": True,
+            "serviceId": service_id,
+            "stateVersion": self.state_version,
+            "currentPathEvaluation": current_eval,
+            "searchStatus": search_res.status,
+            "failureReason": search_res.failure_reason,
+            "candidates": issued,
+        }
+
+    def apply_path(self, service_id: str, candidate_id: str, request_id: str) -> dict[str, Any]:
+        """按候选 ID 提交路径：支持 requestId 幂等、stateVersion 过期拒绝与原子容量校验。"""
+        if request_id in self._receipts:
+            cached = dict(self._receipts[request_id])
+            cached["idempotentReplay"] = True
+            return cached
+
+        def _record(payload: dict[str, Any]) -> dict[str, Any]:
+            self._receipts[request_id] = dict(payload)
+            return payload
+
+        if service_id not in self.services:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "error": "SERVICE_NOT_FOUND",
+                    "message": f"未知业务: {service_id}",
+                }
+            )
+
+        cand = self._candidates.get(candidate_id)
+        if cand is None:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "error": "CANDIDATE_NOT_FOUND",
+                    "message": f"未知候选 ID: {candidate_id}",
+                }
+            )
+
+        if cand.service_id != service_id:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "error": "CANDIDATE_SERVICE_MISMATCH",
+                    "message": f"候选 {candidate_id} 属于 {cand.service_id}，不能提交给 {service_id}",
+                }
+            )
+
+        if cand.state_version != self.state_version:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "candidateId": candidate_id,
+                    "error": "stale_candidate",
+                    "candidateStateVersion": cand.state_version,
+                    "currentStateVersion": self.state_version,
+                    "message": (
+                        f"候选 {candidate_id} 绑定状态版本 {cand.state_version} 已过期"
+                        f"（当前版本 {self.state_version}），请重新调用 find_paths"
+                    ),
+                }
+            )
+
+        svc = self.services[service_id]
+        ev = evaluate_path(self.graph, svc, cand.link_ids, require_simple=True)
+        if not ev.passed:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "candidateId": candidate_id,
+                    "error": "QOS_OR_STRUCTURE_FAILED",
+                    "failureReasons": ev.failure_reasons(),
+                }
+            )
+
+        ok, shortfalls = self.ledger.reserve_path(self.graph, svc, ev.link_ids, ev.node_ids)
+        if not ok:
+            return _record(
+                {
+                    "accepted": False,
+                    "requestId": request_id,
+                    "serviceId": service_id,
+                    "candidateId": candidate_id,
+                    "error": "CAPACITY_INSUFFICIENT",
+                    "shortfalls": shortfalls,
+                }
+            )
+
+        self.active_paths[service_id] = ev.link_ids
+        self.active_nodes[service_id] = ev.node_ids
+        new_version = self.bump_state_version()
+        return _record(
+            {
+                "accepted": True,
+                "requestId": request_id,
+                "serviceId": service_id,
+                "candidateId": candidate_id,
+                "newStateVersion": new_version,
+                "linkIds": list(ev.link_ids),
+                "nodeIds": list(ev.node_ids),
+                "metrics": ev.metrics.to_dict() if ev.metrics else None,
+            }
+        )
