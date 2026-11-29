@@ -458,7 +458,7 @@ def _extract_fallback_tool_calls(content: str) -> list[tuple[str, dict[str, Any]
 
 
 class OpenAICompatibleLLMBackend:
-    """标准 OpenAI 兼容接口客户端（纯标准库 urllib.request，支持 Ollama / vLLM / eval-litellm）。"""
+    """标准 OpenAI 兼容接口客户端（纯标准库 urllib.request，支持 Ollama / vLLM / llama-server / eval-litellm）。"""
 
     backend_name = "llm"
 
@@ -469,6 +469,9 @@ class OpenAICompatibleLLMBackend:
         model: str,
         api_key: str = "sk-aieval-default-master-key",
         timeout_sec: float = 30.0,
+        total_timeout_sec: float | None = None,
+        max_retries: int = 1,
+        retry_backoff_sec: float = 0.25,
         max_rounds: int = 12,
         temperature: float = 0.0,
     ) -> None:
@@ -477,6 +480,9 @@ class OpenAICompatibleLLMBackend:
         self.model_label = model
         self.api_key = api_key
         self.timeout_sec = timeout_sec
+        self.total_timeout_sec = total_timeout_sec
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self.max_rounds = max_rounds
         self.temperature = temperature
 
@@ -495,20 +501,33 @@ class OpenAICompatibleLLMBackend:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"LLM HTTP {exc.code}: {body[:400]}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"无法连接 LLM 接口 {url}: {exc}") from exc
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            req = urllib.request.Request(
+                url,
+                data=raw_body,
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                last_exc = RuntimeError(f"LLM HTTP {exc.code}: {body[:400]}")
+                if exc.code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_sec * (attempt + 1))
+                    continue
+                raise last_exc from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = RuntimeError(f"无法连接或请求 LLM 超时 {url}: {exc}")
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_sec * (attempt + 1))
+                    continue
+                raise last_exc from exc
+        assert last_exc is not None
+        raise last_exc
 
     def run(self, work_order: A2AWorkOrder, runtime: AgentToolRuntime) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -532,6 +551,13 @@ class OpenAICompatibleLLMBackend:
 
         try:
             for round_idx in range(self.max_rounds):
+                if (
+                    self.total_timeout_sec is not None
+                    and (time.perf_counter() - t0) >= self.total_timeout_sec
+                ):
+                    raise TimeoutError(
+                        f"LLM 工单总耗时超过上限 {self.total_timeout_sec:.2f}s（已完成 {llm_calls} 轮）"
+                    )
                 llm_calls += 1
                 resp = self._chat_completion(messages)
                 usage = resp.get("usage") or {}
@@ -809,13 +835,97 @@ class MockLLMBackend(OpenAICompatibleLLMBackend):
         }
 
 
+class FallbackDecisionBackend:
+    """生产级容错包装器：主决策后端（如 LLM）超时、异常或漏处理业务时，自动对未决业务降级到规则引擎兜底。"""
+
+    def __init__(
+        self,
+        primary: DecisionBackend,
+        fallback: DecisionBackend | None = None,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback if fallback is not None else RuleDecisionBackend()
+        self.backend_name = f"{primary.backend_name}+fallback"
+        self.model_label = primary.model_label
+
+    def run(self, work_order: A2AWorkOrder, runtime: AgentToolRuntime) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        primary_error: str | None = None
+        try:
+            stats = dict(self.primary.run(work_order, runtime))
+            if stats.get("error"):
+                primary_error = str(stats["error"])
+        except Exception as exc:
+            primary_error = str(exc)
+            stats = {
+                "backend": self.primary.backend_name,
+                "model": self.primary.model_label,
+                "llmCalls": 0,
+                "promptTokens": 0,
+                "completionTokens": 0,
+                "totalTokens": 0,
+                "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+                "finalMessage": "",
+                "error": primary_error,
+            }
+
+        undecided_items = [
+            item
+            for item in work_order.affected_services
+            if item["serviceId"] not in runtime.decisions
+        ]
+        fallback_triggered = False
+        fallback_reason: str | None = None
+        fallback_sids: list[str] = []
+
+        if primary_error is not None or undecided_items:
+            fallback_triggered = True
+            fallback_sids = [item["serviceId"] for item in undecided_items]
+            if primary_error is not None and fallback_sids:
+                fallback_reason = f"primary_error:{primary_error}; undecided={fallback_sids}"
+            elif primary_error is not None:
+                fallback_reason = f"primary_error:{primary_error}"
+            else:
+                fallback_reason = f"undecided_services:{fallback_sids}"
+
+            if undecided_items:
+                remaining_order = A2AWorkOrder(
+                    work_order_id=f"{work_order.work_order_id}-fb",
+                    from_agent=work_order.from_agent,
+                    to_agent=work_order.to_agent,
+                    time_sec=work_order.time_sec,
+                    state_version=runtime.controller.state_version,
+                    events_summary=list(work_order.events_summary),
+                    affected_services=undecided_items,
+                )
+                self.fallback.run(remaining_order, runtime)
+
+        stats["backend"] = self.backend_name
+        stats["model"] = self.model_label
+        stats["primaryBackend"] = self.primary.backend_name
+        stats["fallbackBackend"] = self.fallback.backend_name
+        stats["fallbackTriggered"] = fallback_triggered
+        stats["fallbackReason"] = fallback_reason
+        stats["fallbackServiceIds"] = fallback_sids
+        stats["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return stats
+
+
 class ResCtlAgent:
     """通信网络资源控制智能体：接收 OpsAgent 工单，通过选定决策后端调用硬校验工具完成闭环。"""
 
     agent_id = "resctl-agent"
 
-    def __init__(self, backend: DecisionBackend) -> None:
-        self.backend = backend
+    def __init__(
+        self,
+        backend: DecisionBackend,
+        *,
+        fallback_backend: DecisionBackend | None = None,
+    ) -> None:
+        if fallback_backend is not None and not isinstance(backend, FallbackDecisionBackend):
+            self.backend: DecisionBackend = FallbackDecisionBackend(backend, fallback_backend)
+        else:
+            self.backend = backend
 
     def handle_work_order(
         self,

@@ -13,7 +13,9 @@ from pathlib import Path
 
 from b03_offline.agents import (
     AgentToolRuntime,
+    FallbackDecisionBackend,
     MockLLMBackend,
+    OpenAICompatibleLLMBackend,
     OpsAgent,
     ResCtlAgent,
     RuleDecisionBackend,
@@ -132,6 +134,99 @@ class TestP3DualAgentBenchmark(unittest.TestCase):
             self.assertEqual(data["totalCasesEvaluated"], 8)
             self.assertTrue((Path(tmpdir) / "trace.jsonl").is_file())
             self.assertTrue((Path(tmpdir) / "summary.csv").is_file())
+
+    def test_fallback_backend_recovers_on_llm_timeout_or_error(self) -> None:
+        """M4-3 故障注入：LLM 超时或连接失败时，自动无缝降级到 RuleDecisionBackend 且零非法变更。"""
+
+        class _TimeoutLLMBackend(OpenAICompatibleLLMBackend):
+            backend_name = "broken-llm"
+
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:1/v1", model="timeout-qwen", max_retries=0)
+
+            def _chat_completion(self, messages):  # type: ignore[override]
+                raise TimeoutError("simulated 3s LLM timeout")
+
+        res = run_benchmark_suite(
+            self.project_root,
+            cases_path=self.cases_path,
+            backends=[FallbackDecisionBackend(_TimeoutLLMBackend(), RuleDecisionBackend())],
+            out_dir=None,
+        )
+        agg = next(iter(res["aggregates"].values()))
+        self.assertEqual(agg["passedCases"], 8)
+        self.assertEqual(agg["totalExecutedIllegalMutations"], 0)
+
+    def test_fallback_backend_recovers_on_garbage_non_tool_output(self) -> None:
+        """M4-3 故障注入：LLM 返回乱码或空文本未调用任何工具时，自动触发规则兜底完成换路。"""
+
+        class _GarbageLLMBackend(OpenAICompatibleLLMBackend):
+            backend_name = "garbage-llm"
+
+            def __init__(self) -> None:
+                super().__init__(base_url="http://mock/v1", model="garbage-qwen")
+
+            def _chat_completion(self, messages):  # type: ignore[override]
+                return {
+                    "choices": [{"message": {"role": "assistant", "content": "抱歉我不太确定怎么处理。"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112},
+                }
+
+        cases = load_benchmark_cases(self.cases_path)
+        case1 = [c for c in cases if c["caseId"] == "case-01-tsv0001-degrade-reroute"][0]
+        ctrl, events, target_sids, newly_added, _ = _prepare_case_environment(case1, self.project_root)
+        wo = OpsAgent().diagnose(
+            ctrl,
+            work_order_id="wo-garbage-1",
+            time_sec=case1["eventTimeSec"],
+            events=events,
+            target_service_ids=target_sids,
+            newly_added_ids=newly_added,
+        )
+        resctl = ResCtlAgent(_GarbageLLMBackend(), fallback_backend=RuleDecisionBackend())
+        report = resctl.handle_work_order(wo, ctrl)
+        self.assertTrue(report["backendStats"]["fallbackTriggered"])
+        self.assertEqual(report["backendStats"]["fallbackServiceIds"], ["TSV0001"])
+        self.assertEqual(report["decisions"]["TSV0001"]["action"], "APPLY_PATH")
+        self.assertEqual(report["executedIllegalMutations"], 0)
+
+    def test_fallback_backend_preserves_partial_llm_decisions_in_multi_service_order(self) -> None:
+        """M4-3 故障注入：多业务工单中 LLM 完成第 1 条后在第 2 条报错，兜底仅补齐未决业务、保留第 1 条已生效结果。"""
+
+        class _PartialCrashLLMBackend(OpenAICompatibleLLMBackend):
+            backend_name = "partial-llm"
+
+            def __init__(self) -> None:
+                super().__init__(base_url="http://mock/v1", model="partial-qwen")
+                self._calls = 0
+                self._delegate = MockLLMBackend()
+
+            def _chat_completion(self, messages):  # type: ignore[override]
+                self._calls += 1
+                # 第 1、2 轮完成 S_HIGH 的 find_paths + apply_path，第 3 轮模拟崩溃
+                if self._calls <= 2:
+                    return self._delegate._chat_completion(messages)
+                raise RuntimeError("simulated mid-order GPU OOM")
+
+        cases = load_benchmark_cases(self.cases_path)
+        case6 = [c for c in cases if c["caseId"] == "case-06-contention-10mbps-stale"][0]
+        ctrl, events, target_sids, newly_added, _ = _prepare_case_environment(case6, self.project_root)
+        wo = OpsAgent().diagnose(
+            ctrl,
+            work_order_id="wo-partial-1",
+            time_sec=case6["eventTimeSec"],
+            events=events,
+            target_service_ids=target_sids,
+            newly_added_ids=newly_added,
+        )
+        resctl = ResCtlAgent(_PartialCrashLLMBackend(), fallback_backend=RuleDecisionBackend())
+        report = resctl.handle_work_order(wo, ctrl)
+        self.assertTrue(report["backendStats"]["fallbackTriggered"])
+        # S_HIGH 已由主 LLM 完成，兜底只补齐 S_LOW
+        self.assertEqual(report["backendStats"]["fallbackServiceIds"], ["S_LOW"])
+        self.assertEqual(report["decisions"]["S_HIGH"]["action"], "APPLY_PATH")
+        self.assertEqual(report["decisions"]["S_LOW"]["action"], "APPLY_PATH")
+        self.assertEqual(report["executedIllegalMutations"], 0)
 
 
 if __name__ == "__main__":

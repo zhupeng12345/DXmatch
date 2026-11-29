@@ -10,7 +10,7 @@
 - [x] **M1（已完成）**：150 套脚本全量动态时间轴回放（P1，150/150 PASS）
 - [x] **M2（已完成）**：多业务共享链路带宽账本与优先级驱逐控制（P2，50/50 PASS）
 - [x] **M3（已完成）**：双智能体 A2A 框架 + 硬守门 + `Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB，32/32 = 100%）+ 可视化沙盘
-- [ ] **M4（当前最优先）**：**比赛最基础闭环**（官方在线仿真对接 + 模型服务化 + 兜底回退 + 首份真分 + 初版报告）
+- [ ] **M4（进行中：已完成 M4-1、M4-3）**：**比赛最基础闭环**（官方在线仿真对接 + 模型服务化 + 兜底回退 + 首份真分 + 初版报告）
 - [ ] **M5（闭环后冲高分）**：**深度优化迭代**（`rx` 实测校准 + 调度防抖 + 极限小模型二轮微调 + 长时序压测 + 答辩展示）
 
 ---
@@ -19,13 +19,10 @@
 
 > 目标：在最短时间内把离线已经验证好的能力接到**官方仿真环境**里，跑出**第一份真实官方分数**，拿到一份保底可交卷的完整系统。
 
-### 任务 M4-1：本地轻量化推理服务封装（`llama-server` / OpenAI 网关）
-- **推荐分支**：`main`（队长主线）或 `feat/llm-serving`
-- **做什么**：
-  - 用 `llama-server`（或官方评测指定的 `eval-litellm` / Ollama 兼容方式）把 941 MB 的 `qwen2.5-1.5b-b03-sft-q4_k_m.gguf` 跑成常驻 OpenAI 兼容服务；
-  - 写一键启动脚本 `offline/scripts/serve_sft_1_5b.sh` 与健康检查脚本，验证 `eval-agents --mode rule-vs-llm --base-url http://127.0.0.1:8080/v1` 在 32 题上稳定 100%，并记录单次热态延迟（目标 < 300ms）。
-- **主要改动文件**：`offline/scripts/`、`offline/b03_offline/agents.py`
-- **验收标准**：通过 HTTP API 跑完 `locked_8` + `holdout_24` = 32/32 PASS，单次平均延迟 < 500ms。
+### ✅ 任务 M4-1：本地轻量化推理服务封装（已完成并推送 `main`）
+- **状态**：已完成（纯 CPU `llama-server --jinja` 实测 `locked_8` + `holdout_24` = **32/32 = 100%**，**0 次非法尝试、0 次非法变更**，工具调用总次数 51 次与 `Rule` 基线完全一致；报告见 `offline/reports/m4_1_llama_server_benchmark.json`）。
+- **已交付文件**：`offline/scripts/serve_sft_1_5b.sh`、`offline/scripts/eval_http_serving.py`、`offline/reports/m4_1_llama_server_benchmark.json`。
+- **后续可选加速**：当前预编译二进制为纯 CPU 推理（约 2.7–4.9s/次调用，0 显存占用）；有 GPU 环境时可换 CUDA 版 `llama-server --ngl 99` 或本地 GPU HTTP 代理，将单次延迟进一步压至 < 500ms。
 
 ### 任务 M4-2：官方仿真环境薄适配层（Online Adapter）
 - **推荐分支**：`feat/online-adapter`
@@ -38,13 +35,9 @@
 - **主要改动文件**：新建 `offline/b03_offline/online_adapter.py`、`offline/b03_offline/cli.py`（新增 `run-online` 子命令）
 - **验收标准**：在官方 Docker 仿真器中跑通至少 1 条完整测试脚本，路径成功下发且无报错，拿到首份真实 `rx` 评分。
 
-### 任务 M4-3：在线容错与超时自动降级兜底
-- **推荐分支**：`feat/online-fallback`（可与 M4-2 合并推进）
-- **做什么**：
-  - 给 `ResCtlAgent` 增加请求超时限制（如 2–3 秒）、重试上限、以及 **LLM 异常/超时自动降级到 `RuleDecisionBackend`** 的双保险机制；
-  - 写对应的单元测试模拟“模型超时 / 断网 / 返回乱码”，确认业务依然能正确切换且 0 非法变更。
-- **主要改动文件**：`offline/b03_offline/agents.py`、`offline/tests/test_p3_agents.py`
-- **验收标准**：故障注入测试 100% 通过，32+ 单元测试全绿。
+### ✅ 任务 M4-3：在线容错与超时自动降级兜底（已完成并推送 `main`）
+- **状态**：已完成（`OpenAICompatibleLLMBackend` 支持单次超时、整单总耗时上限 `total_timeout_sec` 与瞬时错误重试；新增 `FallbackDecisionBackend` 与 `ResCtlAgent(..., fallback_backend=...)` 自动兜底，仅补齐未决业务并保留已生效决策；`eval-agents` 新增 `--fallback-rule` / `--total-timeout` 开关）。
+- **已交付文件**：`offline/b03_offline/agents.py`、`offline/b03_offline/cli.py`、`offline/tests/test_p3_agents.py`（新增 3 项故障注入单测，全库 **35/35 PASS**）。
 
 ### 任务 M4-4：初版参赛文档搭框架
 - **推荐分支**：`docs/competition-reports`

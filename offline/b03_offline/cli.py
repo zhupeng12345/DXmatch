@@ -22,6 +22,7 @@ from .data_loader import (
 )
 from .agents import (
     DecisionBackend,
+    FallbackDecisionBackend,
     MockLLMBackend,
     OpenAICompatibleLLMBackend,
     RuleDecisionBackend,
@@ -343,6 +344,17 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument("--model", default="qwen2.5:3b", help="模型名称（如 qwen2.5:3b / Qwen2.5-7B-Instruct-AWQ）")
     eval_cmd.add_argument("--api-key", default="sk-aieval-default-master-key", help="Bearer 密钥（本地无鉴权时可留默认或传空串）")
     eval_cmd.add_argument("--timeout", type=float, default=45.0, help="单次模型请求超时秒数（默认 45）")
+    eval_cmd.add_argument(
+        "--total-timeout",
+        type=float,
+        default=None,
+        help="可选：单条工单总耗时上限秒数（超时后触发错误或规则降级）",
+    )
+    eval_cmd.add_argument(
+        "--fallback-rule",
+        action="store_true",
+        help="M4 容错模式：LLM 超时/断网/漏处置时自动降级到 RuleDecisionBackend 兜底",
+    )
     eval_cmd.add_argument("--max-rounds", type=int, default=12, help="单用例最大工具对话轮次（默认 12）")
     eval_cmd.add_argument("--splits", default=None, help="可选：只跑指定划分，逗号分隔（dev,val,holdout）")
     eval_cmd.add_argument("--out-dir", default="offline/runs/p3_latest", help="导出 trace.jsonl 与 summary.csv 的目录")
@@ -456,15 +468,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.mode in {"mock-llm", "rule-vs-mock"}:
                 backends.append(MockLLMBackend())
             if args.mode in {"llm", "rule-vs-llm"}:
-                backends.append(
-                    OpenAICompatibleLLMBackend(
-                        base_url=args.base_url,
-                        model=args.model,
-                        api_key=args.api_key,
-                        timeout_sec=args.timeout,
-                        max_rounds=args.max_rounds,
-                    )
+                llm_backend: DecisionBackend = OpenAICompatibleLLMBackend(
+                    base_url=args.base_url,
+                    model=args.model,
+                    api_key=args.api_key,
+                    timeout_sec=args.timeout,
+                    total_timeout_sec=args.total_timeout,
+                    max_rounds=args.max_rounds,
                 )
+                if args.fallback_rule:
+                    llm_backend = FallbackDecisionBackend(llm_backend, RuleDecisionBackend())
+                backends.append(llm_backend)
 
             result = run_benchmark_suite(
                 project_root,
