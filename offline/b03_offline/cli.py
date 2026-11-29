@@ -35,6 +35,7 @@ from .capacity import (
     PRIORITY_POLICY_TEST_FIRST,
 )
 from .graph import NetworkGraph
+from .online_adapter import OfficialSimulatorClient, OnlineClosedLoopRunner, OnlineRunnerConfig
 from .path_search import search_feasible_paths
 from .qos import evaluate_path
 from .replay import ReplayConfig, replay_all_offline_scripts, replay_script
@@ -369,6 +370,70 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
     serve_cmd.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     serve_cmd.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+
+    # M4-2: 对接官方仿真软件公开 HTTP API（10100/api/open/v1）在线闭环
+    online_cmd = subparsers.add_parser(
+        "run-online",
+        help="M4-2：连接官方仿真平台 /api/open/v1 与大模型网关，运行在线感知-决策-下发闭环",
+    )
+    online_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
+    online_cmd.add_argument(
+        "--sim-url",
+        default="http://127.0.0.1:10100",
+        help="官方仿真平台地址（默认 http://127.0.0.1:10100）",
+    )
+    online_cmd.add_argument("--token", default="", help="仿真平台 X-Open-Token 公开令牌")
+    online_cmd.add_argument(
+        "--mode",
+        choices=["rule", "mock-llm", "llm"],
+        default="llm",
+        help="决策后端：llm（默认）/ rule / mock-llm",
+    )
+    online_cmd.add_argument(
+        "--llm-base-url",
+        default="http://127.0.0.1:10110/v1",
+        help="大模型 OpenAI 兼容网关地址（官方 eval-litellm 默认 http://127.0.0.1:10110/v1）",
+    )
+    online_cmd.add_argument("--model", default="qwen2.5-1.5b-b03-sft", help="大模型名称")
+    online_cmd.add_argument(
+        "--api-key",
+        default="sk-aieval-default-master-key",
+        help="大模型网关 Bearer 密钥（官方默认 sk-aieval-default-master-key）",
+    )
+    online_cmd.add_argument("--sim-timeout", type=float, default=6.0, help="仿真 API 单次超时秒数（官方建议 6s）")
+    online_cmd.add_argument("--llm-timeout", type=float, default=15.0, help="LLM 单次请求超时秒数（默认 15s）")
+    online_cmd.add_argument("--total-timeout", type=float, default=25.0, help="单工单 LLM 总超时秒数（默认 25s）")
+    online_cmd.add_argument(
+        "--no-fallback-rule",
+        action="store_true",
+        help="关闭默认开启的 LLM 异常自动降级规则兜底（仅调试时使用）",
+    )
+    online_cmd.add_argument("--start-suite", default=None, help="可选：自动调用 /simulation/start 启动指定套件")
+    online_cmd.add_argument("--start-scenario", default=None, help="可选：自动启动指定场景实例（如 sce01）")
+    online_cmd.add_argument("--start-script", default=None, help="可选：自动启动指定脚本（如 script-01）")
+    online_cmd.add_argument("--poll-interval", type=float, default=1.0, help="事件轮询间隔秒数（官方要求 <=10s，默认 1.0）")
+    online_cmd.add_argument("--max-ticks", type=int, default=30, help="最大轮询轮次（默认 30）")
+    online_cmd.add_argument("--duration-sec", type=float, default=None, help="可选：最长运行秒数")
+    online_cmd.add_argument(
+        "--capacity-mode",
+        choices=[CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL],
+        default=CAPACITY_MODE_UNDIRECTED,
+        help="离线容量账本口径（默认 undirected_shared）",
+    )
+    online_cmd.add_argument(
+        "--priority-policy",
+        choices=[PRIORITY_POLICY_ONLY, PRIORITY_POLICY_TEST_FIRST],
+        default=PRIORITY_POLICY_ONLY,
+        help="优先级排序策略（默认 priority_only）",
+    )
+    online_cmd.add_argument(
+        "--enable-rx-trigger",
+        action="store_true",
+        help="启用基于在线接收端 actual(rx) 实测指标超限的主动重路由触发",
+    )
+    online_cmd.add_argument("--out-dir", default="offline/runs/m4_online_latest", help="在线轨迹落盘目录")
+    online_cmd.add_argument("--output", default=None, help="可选：将汇总 JSON 另存路径")
+    online_cmd.add_argument("--compact", action="store_true", help="紧凑单行 JSON 输出")
     return parser
 
 
@@ -494,6 +559,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "serve":
             run_web_server(project_root, host=args.host, port=args.port)
             return 0
+
+        if args.command == "run-online":
+            out_dir = Path(args.out_dir) if args.out_dir else None
+            if out_dir is not None and not out_dir.is_absolute():
+                out_dir = (project_root / out_dir).resolve()
+
+            client = OfficialSimulatorClient(
+                base_url=args.sim_url,
+                open_token=args.token,
+                timeout_sec=args.sim_timeout,
+            )
+            primary_backend: DecisionBackend
+            fallback_backend: DecisionBackend | None = None
+            if args.mode == "rule":
+                primary_backend = RuleDecisionBackend()
+            elif args.mode == "mock-llm":
+                primary_backend = MockLLMBackend()
+                if not args.no_fallback_rule:
+                    fallback_backend = RuleDecisionBackend()
+            else:
+                primary_backend = OpenAICompatibleLLMBackend(
+                    base_url=args.llm_base_url,
+                    model=args.model,
+                    api_key=args.api_key,
+                    timeout_sec=args.llm_timeout,
+                    total_timeout_sec=args.total_timeout,
+                )
+                if not args.no_fallback_rule:
+                    fallback_backend = RuleDecisionBackend()
+
+            runner = OnlineClosedLoopRunner(
+                client=client,
+                backend=primary_backend,
+                fallback_backend=fallback_backend,
+                config=OnlineRunnerConfig(
+                    capacity_mode=args.capacity_mode,
+                    priority_policy=args.priority_policy,
+                    poll_interval_sec=args.poll_interval,
+                    max_ticks=args.max_ticks,
+                    duration_sec=args.duration_sec,
+                    enable_rx_trigger=args.enable_rx_trigger,
+                    out_dir=out_dir,
+                ),
+            )
+            result = runner.run(
+                start_suite_id=args.start_suite,
+                start_scenario_id=args.start_scenario,
+                start_script_id=args.start_script,
+            )
+            _emit_json(result, output_path=args.output, compact=args.compact)
+            return 0 if result["rejectedOrErrorSubmissions"] == 0 else 1
     except DataValidationError as exc:
         err_payload = {"error": "DATA_VALIDATION_ERROR", "message": str(exc)}
         print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)

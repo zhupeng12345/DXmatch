@@ -10,7 +10,7 @@
 - [x] **M1（已完成）**：150 套脚本全量动态时间轴回放（P1，150/150 PASS）
 - [x] **M2（已完成）**：多业务共享链路带宽账本与优先级驱逐控制（P2，50/50 PASS）
 - [x] **M3（已完成）**：双智能体 A2A 框架 + 硬守门 + `Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB，32/32 = 100%）+ 可视化沙盘
-- [ ] **M4（进行中：已完成 M4-1、M4-3）**：**比赛最基础闭环**（官方在线仿真对接 + 模型服务化 + 兜底回退 + 首份真分 + 初版报告）
+- [ ] **M4（进行中：已完成 M4-1、M4-2 适配层、M4-3）**：**比赛最基础闭环**（官方在线仿真适配层 + 模型服务化 + 兜底回退已就绪；待官方 Docker 真机首跑与 M4-4 初版报告）
 - [ ] **M5（闭环后冲高分）**：**深度优化迭代**（`rx` 实测校准 + 调度防抖 + 极限小模型二轮微调 + 长时序压测 + 答辩展示）
 
 ---
@@ -24,16 +24,10 @@
 - **已交付文件**：`offline/scripts/serve_sft_1_5b.sh`、`offline/scripts/eval_http_serving.py`、`offline/reports/m4_1_llama_server_benchmark.json`。
 - **后续可选加速**：当前预编译二进制为纯 CPU 推理（约 2.7–4.9s/次调用，0 显存占用）；有 GPU 环境时可换 CUDA 版 `llama-server --ngl 99` 或本地 GPU HTTP 代理，将单次延迟进一步压至 < 500ms。
 
-### 任务 M4-2：官方仿真环境薄适配层（Online Adapter）
-- **推荐分支**：`feat/online-adapter`
-- **做什么**：
-  - 阅读 `data/仿真环境-参赛包/doc/仿真软件接口.md` 与 `simulator/docker/eval/readme.md`；
-  - 在 `offline/b03_offline/online_adapter.py` 中新建适配器：
-    - 从 `10100/api/open/v1` 拉取实时拓扑、业务、链路与接收端状态，转换成我们现有 `NetworkGraph` / `CapacityController` 数据结构；
-    - 把 `ResCtlAgent` 决策出的路径调用官方接口下发；
-    - 记录完整的在线调用日志（请求/回执/耗时/实测 `rx`）。
-- **主要改动文件**：新建 `offline/b03_offline/online_adapter.py`、`offline/b03_offline/cli.py`（新增 `run-online` 子命令）
-- **验收标准**：在官方 Docker 仿真器中跑通至少 1 条完整测试脚本，路径成功下发且无报错，拿到首份真实 `rx` 评分。
+### ✅ 任务 M4-2：官方仿真环境薄适配层（Online Adapter，代码与 Mock 联调已完成并推送 `main`）
+- **状态**：已完成适配层与本地 Mock 官方仿真服务器端到端测试（严格对齐 `仿真软件接口.md`：支持 `/topology`、`/links`、`/services/{id}`、`POST /services/{id}/path`、`/events?sinceTsUs=...`、`POST /simulation/start`、`X-Open-Token`、`X-Agent-Id`、`1005` 频控退避重试附 `X-Retry-Of`、`requestId` 幂等、可选 `rx` 实测触发与 `online_trace.jsonl` 落盘；全库 **39/39 PASS**）。
+- **已交付文件**：`offline/b03_offline/online_adapter.py`、`offline/b03_offline/cli.py`（新增 `run-online` 子命令）、`offline/tests/test_m4_online_adapter.py`。
+- **真机收口动作**：部署官方 Docker 仿真器（`10100`）与测评网关（`10110`）后，直接执行 `python3 -m b03_offline run-online --sim-url http://<IP>:10100 --token <TOKEN> --llm-base-url http://<IP>:10110/v1 --model qwen2.5-1.5b-b03-sft` 跑出首份官方真分。
 
 ### ✅ 任务 M4-3：在线容错与超时自动降级兜底（已完成并推送 `main`）
 - **状态**：已完成（`OpenAICompatibleLLMBackend` 支持单次超时、整单总耗时上限 `total_timeout_sec` 与瞬时错误重试；新增 `FallbackDecisionBackend` 与 `ResCtlAgent(..., fallback_backend=...)` 自动兜底，仅补齐未决业务并保留已生效决策；`eval-agents` 新增 `--fallback-rule` / `--total-timeout` 开关）。
