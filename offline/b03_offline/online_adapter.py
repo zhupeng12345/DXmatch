@@ -92,6 +92,8 @@ class OfficialSimulatorClient:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.05, float(retry_backoff_sec))
 
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
         self._req_seq = 0
         self.api_call_count = 0
         self.retry_count = 0
@@ -142,7 +144,20 @@ class OfficialSimulatorClient:
             t0 = time.perf_counter()
             self.api_call_count += 1
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                host = urllib.parse.urlparse(url).hostname or ""
+                is_private = (
+                    host in {"localhost", "127.0.0.1", "::1"}
+                    or host.startswith("127.")
+                    or host.startswith("10.")
+                    or host.startswith("192.168.")
+                    or any(host.startswith(f"172.{i}.") for i in range(16, 32))
+                )
+                ctx_resp = (
+                    self._opener.open(req, timeout=self.timeout_sec)
+                    if is_private
+                    else urllib.request.urlopen(req, timeout=self.timeout_sec)
+                )
+                with ctx_resp as resp:
                     status_code = getattr(resp, "status", 200)
                     payload = json.loads(resp.read().decode("utf-8"))
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -640,11 +655,14 @@ class OnlineClosedLoopRunner:
             cur_links = ctrl.active_paths.get(sid)
             cur_nodes = ctrl.active_nodes.get(sid) or ()
 
-            # 1) 新接入或尚无路径的业务
-            if sid in newly_added or cur_links is None:
+            # 1) 尚无路径的业务，或运行期动态新接入的业务（首轮快照已有健康初始路径的业务无需打扰）
+            if cur_links is None:
                 if is_initial_tick or sid in newly_added or sid in changed_services or has_recovery:
                     targets.add(sid)
                     continue
+            elif (not is_initial_tick) and sid in newly_added:
+                targets.add(sid)
+                continue
 
             # 2) 端点/经过链路/经过节点受事件波及
             if (

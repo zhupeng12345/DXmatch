@@ -21,6 +21,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence
@@ -457,6 +458,22 @@ def _extract_fallback_tool_calls(content: str) -> list[tuple[str, dict[str, Any]
     return extracted
 
 
+def _urlopen_no_local_proxy(req: urllib.request.Request, *, timeout: float):
+    """对回环与私网地址（127.x / localhost / 10.x / 172.16-31.x / 192.168.x）绕过环境变量 HTTP 代理。"""
+    host = urllib.parse.urlparse(req.full_url).hostname or ""
+    is_private = (
+        host in {"localhost", "127.0.0.1", "::1"}
+        or host.startswith("127.")
+        or host.startswith("10.")
+        or host.startswith("192.168.")
+        or any(host.startswith(f"172.{i}.") for i in range(16, 32))
+    )
+    if is_private:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 class OpenAICompatibleLLMBackend:
     """标准 OpenAI 兼容接口客户端（纯标准库 urllib.request，支持 Ollama / vLLM / llama-server / eval-litellm）。"""
 
@@ -511,7 +528,7 @@ class OpenAICompatibleLLMBackend:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                with _urlopen_no_local_proxy(req, timeout=self.timeout_sec) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
