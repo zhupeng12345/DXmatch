@@ -10,7 +10,7 @@
 - [x] **M1（已完成）**：150 套脚本全量动态时间轴回放（P1，150/150 PASS）
 - [x] **M2（已完成）**：多业务共享链路带宽账本与优先级驱逐控制（P2，50/50 PASS）
 - [x] **M3（已完成）**：双智能体 A2A 框架 + 硬守门 + `Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB，32/32 = 100%）+ 可视化沙盘
-- [ ] **M4（进行中：已完成 M4-1、M4-2 适配层、M4-3）**：**比赛最基础闭环**（官方在线仿真适配层 + 模型服务化 + 兜底回退已就绪；待官方 Docker 真机首跑与 M4-4 初版报告）
+- [x] **M4（代码、文档与 Mock 联调全部完成；待官方 Docker 真机首跑填真分）**：**比赛最基础闭环**（M4-1 模型服务化 + M4-2 官方 `/api/open/v1` 适配层 + M4-3 超时/规则降级兜底 + M4-4 初版参赛设计方案与实验分析报告均已推上 `main`）
 - [ ] **M5（闭环后冲高分）**：**深度优化迭代**（`rx` 实测校准 + 调度防抖 + 极限小模型二轮微调 + 长时序压测 + 答辩展示）
 
 ---
@@ -33,15 +33,9 @@
 - **状态**：已完成（`OpenAICompatibleLLMBackend` 支持单次超时、整单总耗时上限 `total_timeout_sec` 与瞬时错误重试；新增 `FallbackDecisionBackend` 与 `ResCtlAgent(..., fallback_backend=...)` 自动兜底，仅补齐未决业务并保留已生效决策；`eval-agents` 新增 `--fallback-rule` / `--total-timeout` 开关）。
 - **已交付文件**：`offline/b03_offline/agents.py`、`offline/b03_offline/cli.py`、`offline/tests/test_p3_agents.py`（新增 3 项故障注入单测，全库 **35/35 PASS**）。
 
-### 任务 M4-4：初版参赛文档搭框架
-- **推荐分支**：`docs/competition-reports`
-- **做什么**：
-  - 对照 `赛题/` 中的两份官方 Word 模板（《智能体设计方案》《智能体实验结果分析报告》），先在 `offline/docs/` 下用 Markdown 写好初版内容框架：
-    - 系统双智能体架构图与 A2A 交互协议；
-    - 硬守门机制与容量账本设计；
-    - 已有的 5 路模型离线对比表与 150 脚本回放统计（预留在线真实得分填入位置）。
-- **主要改动文件**：新建 `offline/docs/design_plan.md`、`offline/docs/experiment_report.md`
-- **验收标准**：章节与官方模板逐条对齐，图表数据全部来自 `offline/reports/` 实测文件，无任何编造数字。
+### ✅ 任务 M4-4：初版参赛文档搭框架（已完成并推送 `main`）
+- **状态**：已完成（严格 1:1 对齐 `赛题/` 两份官方 Word 模板章节结构，填入全部实测架构图、150 脚本回放、5 路模型消融对比、HTTP 32 题实测与 39 项单测数据，并为官方 Docker 真机 `rx` 评分、拓扑/评估截图及 `.tar.gz` 附件打包预留标准填报位）。
+- **已交付文件**：`offline/docs/design_plan.md`（《智能体设计方案》初版）、`offline/docs/experiment_report.md`（《智能体实验结果分析报告》初版）。
 
 ---
 
