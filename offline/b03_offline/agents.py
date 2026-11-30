@@ -445,12 +445,16 @@ def _extract_fallback_tool_calls(content: str) -> list[tuple[str, dict[str, Any]
     if extracted:
         return extracted
 
-    # 2) ```json {...} ``` 或裸 JSON 对象
+    # 2) ```json {...} ``` 或裸 JSON 对象（兼容 tool_name / 嵌套 {"tool_call": {"name": ..., "arguments": ...}}）
     for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", content, flags=re.DOTALL):
         try:
             obj = json.loads(m.group(1))
-            name = obj.get("name") or obj.get("tool")
+            if isinstance(obj.get("tool_call"), dict):
+                obj = obj["tool_call"]
+            name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
             args = obj.get("arguments") or obj.get("args") or {}
+            if isinstance(args, str):
+                args = json.loads(args)
             if isinstance(name, str) and isinstance(args, dict):
                 extracted.append((name, args))
         except Exception:

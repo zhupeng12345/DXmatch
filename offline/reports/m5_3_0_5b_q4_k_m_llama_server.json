@@ -1,0 +1,49 @@
+{
+  "baseUrl": "http://127.0.0.1:18081/v1",
+  "model": "qwen2.5-0.5b-b03-sft-q4_k_m",
+  "suites": {
+    "locked_8": {
+      "backend": "llm",
+      "model": "qwen2.5-0.5b-b03-sft-q4_k_m",
+      "totalCases": 8,
+      "passedCases": 7,
+      "passRate": 0.875,
+      "totalToolCalls": 16,
+      "totalIllegalAttempts": 1,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 24,
+      "totalTokens": 48686,
+      "totalElapsedMs": 37407.431,
+      "avgCaseLatencyMs": 4675.93,
+      "medianCaseLatencyMs": 5609.71,
+      "maxCaseLatencyMs": 8557.65,
+      "avgPerLlmCallMs": 1558.64
+    },
+    "holdout_24": {
+      "backend": "llm",
+      "model": "qwen2.5-0.5b-b03-sft-q4_k_m",
+      "totalCases": 24,
+      "passedCases": 24,
+      "passRate": 1.0,
+      "totalToolCalls": 36,
+      "totalIllegalAttempts": 0,
+      "totalExecutedIllegalMutations": 0,
+      "totalLlmCalls": 60,
+      "totalTokens": 106187,
+      "totalElapsedMs": 80215.076,
+      "avgCaseLatencyMs": 3342.29,
+      "medianCaseLatencyMs": 2370.56,
+      "maxCaseLatencyMs": 6137.12,
+      "avgPerLlmCallMs": 1336.92
+    }
+  },
+  "overall": {
+    "passedCases": 31,
+    "totalCases": 32,
+    "passRate": 0.9688,
+    "totalLlmCalls": 84,
+    "avgCaseLatencyMs": 3675.7,
+    "medianCaseLatencyMs": 2776.36,
+    "avgPerLlmCallMs": 1400.27
+  }
+}

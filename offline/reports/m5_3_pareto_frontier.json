@@ -1,0 +1,311 @@
+{
+  "models": {
+    "Rule": {
+      "sizeMiB": 0.0,
+      "suites": {
+        "locked_8": {
+          "backend": "rule",
+          "model": "deterministic-rule-v1",
+          "totalCases": 8,
+          "passedCases": 8,
+          "passRate": 1.0,
+          "totalToolCalls": 15,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 0,
+          "totalTokens": 0,
+          "totalElapsedMs": 4.183
+        },
+        "holdout_24": {
+          "backend": "rule",
+          "model": "deterministic-rule-v1",
+          "totalCases": 24,
+          "passedCases": 24,
+          "passRate": 1.0,
+          "totalToolCalls": 36,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 0,
+          "totalTokens": 0,
+          "totalElapsedMs": 22.353
+        }
+      }
+    },
+    "Qwen2.5-0.5B-Base-Q4_K_M": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "sizeMiB": 468.64,
+      "sizeGiB": 0.458,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-Base-Q4_K_M",
+          "totalCases": 8,
+          "passedCases": 2,
+          "passRate": 0.25,
+          "totalToolCalls": 0,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 8,
+          "totalTokens": 12473,
+          "totalElapsedMs": 72230.45,
+          "warmAvgMs": 1879.91,
+          "warmMedianMs": 2881.64
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-Base-Q4_K_M",
+          "totalCases": 24,
+          "passedCases": 6,
+          "passRate": 0.25,
+          "totalToolCalls": 0,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 24,
+          "totalTokens": 34797,
+          "totalElapsedMs": 31059.62,
+          "warmAvgMs": 1223.26,
+          "warmMedianMs": 498.62
+        }
+      },
+      "overall": {
+        "passedCases": 8,
+        "totalCases": 32,
+        "passRate": 0.25,
+        "totalToolCalls": 0,
+        "totalIllegalAttempts": 0,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 47270
+      }
+    },
+    "Qwen2.5-0.5B-B03-SFT-BF16": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-B03-SFT/model.safetensors",
+      "sizeMiB": 942.32,
+      "sizeGiB": 0.92,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-BF16",
+          "totalCases": 8,
+          "passedCases": 7,
+          "passRate": 0.875,
+          "totalToolCalls": 16,
+          "totalIllegalAttempts": 1,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 24,
+          "totalTokens": 48752,
+          "totalElapsedMs": 25626.135,
+          "warmAvgMs": 1099.02,
+          "warmMedianMs": 1137.4
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-BF16",
+          "totalCases": 24,
+          "passedCases": 24,
+          "passRate": 1.0,
+          "totalToolCalls": 36,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 60,
+          "totalTokens": 106283,
+          "totalElapsedMs": 21359.613,
+          "warmAvgMs": 878.5,
+          "warmMedianMs": 638.77
+        }
+      },
+      "overall": {
+        "passedCases": 31,
+        "totalCases": 32,
+        "passRate": 0.9688,
+        "totalToolCalls": 52,
+        "totalIllegalAttempts": 1,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 155035
+      }
+    },
+    "Qwen2.5-0.5B-B03-SFT-Q4_K_M": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-B03-SFT-GGUF/qwen2.5-0.5b-b03-sft-q4_k_m.gguf",
+      "sizeMiB": 379.38,
+      "sizeGiB": 0.37,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-Q4_K_M",
+          "totalCases": 8,
+          "passedCases": 2,
+          "passRate": 0.25,
+          "totalToolCalls": 4,
+          "totalIllegalAttempts": 2,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 10,
+          "totalTokens": 17356,
+          "totalElapsedMs": 68225.505,
+          "warmAvgMs": 2180.4,
+          "warmMedianMs": 2343.75
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-Q4_K_M",
+          "totalCases": 24,
+          "passedCases": 6,
+          "passRate": 0.25,
+          "totalToolCalls": 28,
+          "totalIllegalAttempts": 12,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 40,
+          "totalTokens": 73055,
+          "totalElapsedMs": 50966.337,
+          "warmAvgMs": 2069.83,
+          "warmMedianMs": 1156.83
+        }
+      },
+      "overall": {
+        "passedCases": 8,
+        "totalCases": 32,
+        "passRate": 0.25,
+        "totalToolCalls": 32,
+        "totalIllegalAttempts": 14,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 90411
+      }
+    },
+    "Qwen2.5-1.5B-B03-SFT-Q3_K_M": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-1.5B-B03-SFT-GGUF/qwen2.5-1.5b-b03-sft-q3_k_m.gguf",
+      "sizeMiB": 786.0,
+      "sizeGiB": 0.768,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-1.5B-B03-SFT-Q3_K_M",
+          "totalCases": 8,
+          "passedCases": 3,
+          "passRate": 0.375,
+          "totalToolCalls": 9,
+          "totalIllegalAttempts": 1,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 15,
+          "totalTokens": 28529,
+          "totalElapsedMs": 57801.343,
+          "warmAvgMs": 1334.05,
+          "warmMedianMs": 625.58
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-1.5B-B03-SFT-Q3_K_M",
+          "totalCases": 24,
+          "passedCases": 7,
+          "passRate": 0.2917,
+          "totalToolCalls": 7,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 31,
+          "totalTokens": 44074,
+          "totalElapsedMs": 16790.54,
+          "warmAvgMs": 702.14,
+          "warmMedianMs": 675.86
+        }
+      },
+      "overall": {
+        "passedCases": 10,
+        "totalCases": 32,
+        "passRate": 0.3125,
+        "totalToolCalls": 16,
+        "totalIllegalAttempts": 1,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 72603
+      }
+    },
+    "Qwen2.5-1.5B-B03-SFT-Q4_K_M": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-1.5B-B03-SFT-GGUF/qwen2.5-1.5b-b03-sft-q4_k_m.gguf",
+      "sizeMiB": 940.37,
+      "sizeGiB": 0.918,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-1.5B-B03-SFT-Q4_K_M",
+          "totalCases": 8,
+          "passedCases": 8,
+          "passRate": 1.0,
+          "totalToolCalls": 17,
+          "totalIllegalAttempts": 1,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 23,
+          "totalTokens": 48169,
+          "totalElapsedMs": 36045.74,
+          "warmAvgMs": 1008.9,
+          "warmMedianMs": 992.36
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-1.5B-B03-SFT-Q4_K_M",
+          "totalCases": 24,
+          "passedCases": 24,
+          "passRate": 1.0,
+          "totalToolCalls": 36,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 60,
+          "totalTokens": 107243,
+          "totalElapsedMs": 18457.251,
+          "warmAvgMs": 758.36,
+          "warmMedianMs": 552.82
+        }
+      },
+      "overall": {
+        "passedCases": 32,
+        "totalCases": 32,
+        "passRate": 1.0,
+        "totalToolCalls": 53,
+        "totalIllegalAttempts": 1,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 155412
+      }
+    },
+    "Qwen2.5-0.5B-B03-SFT-Q8_0": {
+      "weightFile": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-B03-SFT-GGUF/qwen2.5-0.5b-b03-sft-q8_0.gguf",
+      "sizeMiB": 506.47,
+      "sizeGiB": 0.495,
+      "suites": {
+        "locked_8": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-Q8_0",
+          "totalCases": 8,
+          "passedCases": 2,
+          "passRate": 0.25,
+          "totalToolCalls": 0,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 8,
+          "totalTokens": 11599,
+          "totalElapsedMs": 30080.637,
+          "warmAvgMs": 343.86,
+          "warmMedianMs": 259.73
+        },
+        "holdout_24": {
+          "backend": "local-gguf",
+          "model": "Qwen2.5-0.5B-B03-SFT-Q8_0",
+          "totalCases": 24,
+          "passedCases": 6,
+          "passRate": 0.25,
+          "totalToolCalls": 0,
+          "totalIllegalAttempts": 0,
+          "totalExecutedIllegalMutations": 0,
+          "totalLlmCalls": 24,
+          "totalTokens": 32579,
+          "totalElapsedMs": 5661.641,
+          "warmAvgMs": 237.24,
+          "warmMedianMs": 258.81
+        }
+      },
+      "overall": {
+        "passedCases": 8,
+        "totalCases": 32,
+        "passRate": 0.25,
+        "totalToolCalls": 0,
+        "totalIllegalAttempts": 0,
+        "totalExecutedIllegalMutations": 0,
+        "totalTokens": 44178
+      }
+    }
+  }
+}
