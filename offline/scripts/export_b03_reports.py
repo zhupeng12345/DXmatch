@@ -70,7 +70,8 @@ def fill_report(pf, markdown, template, destination, team, date, expected_headin
             doc.add_heading(text, 1)
         elif line.startswith(("### ", "#### ")):
             level = len(line.split(" ", 1)[0]) - 1
-            doc.add_heading(line.split(" ", 1)[1].replace("`", ""), level)
+            text = re.sub(r"^\d+(?:\.\d+)+\s+", "", line.split(" ", 1)[1])
+            doc.add_heading(text.replace("`", ""), level)
         elif line.startswith("|"):
             rows = [line]
             line = next(lines, None)
