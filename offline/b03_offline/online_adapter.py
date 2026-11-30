@@ -490,7 +490,7 @@ class OnlineRunnerConfig:
     max_candidates: int = 3
     max_expansions: int = 5000
     max_hops: int = 16
-    manage_categories: tuple[str, ...] = ("test", "background")
+    manage_categories: tuple[str, ...] = ("test",)
     enable_rx_trigger: bool = False
     rx_bw_margin_ratio: float = 0.90
     stop_when_no_active_services: bool = False
@@ -612,6 +612,7 @@ class OnlineClosedLoopRunner:
             max_expansions=self.config.max_expansions,
             max_hops=self.config.max_hops,
             bandwidth_headroom=self.config.bandwidth_headroom,
+            exclude_current_path=True,
         )
         ctrl.state_version = prev_version + 1
 
@@ -665,7 +666,8 @@ class OnlineClosedLoopRunner:
         is_initial_tick: bool,
         check_rx: bool,
     ) -> tuple[list[str], set[str], dict[str, list[str]]]:
-        managed_cats = set(self.config.manage_categories)
+        # 仿真器只接受测试业务换路。背景业务仍保留在快照和容量账本中。
+        managed_cats = set(self.config.manage_categories) & {"test"}
         managed_sids = [
             sid for sid, svc in ctrl.services.items() if svc.category in managed_cats
         ]
@@ -961,6 +963,8 @@ class OnlineClosedLoopRunner:
             work_orders.append({
                 "workOrderId": wo_id,
                 "serviceIds": chunk,
+                "eventIds": [event["attrs"]["eventId"] for event in work_order.events_summary],
+                "affectedServices": work_order.affected_services,
                 "backendStats": agent_report["backendStats"],
             })
             tool_call_count += agent_report["toolCallCount"]

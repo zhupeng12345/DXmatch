@@ -371,6 +371,7 @@ class CapacityController:
         max_expansions: int = 5000,
         max_hops: int = 16,
         bandwidth_headroom: float = 0,
+        exclude_current_path: bool = False,
     ) -> None:
         self.graph = graph
         self.services = dict(services)
@@ -380,6 +381,7 @@ class CapacityController:
         self.max_candidates = max_candidates
         self.max_expansions = max_expansions
         self.max_hops = max_hops
+        self.exclude_current_path = exclude_current_path
 
         self.ledger = CapacityLedger(capacity_mode=capacity_mode, bandwidth_headroom=bandwidth_headroom)
         self.active_paths: dict[str, tuple[str, ...] | None] = {sid: None for sid in self.services}
@@ -408,6 +410,9 @@ class CapacityController:
 
         avail_fn = self.ledger.make_available_bw_fn(self.graph, exclude_service_id=service_id)
         degraded_path = self.rx_degraded_paths.get(service_id)
+        excluded_paths = {degraded_path} if degraded_path else set()
+        if self.exclude_current_path and cur_links:
+            excluded_paths.add(cur_links)
         search_res: SearchResult = search_feasible_paths(
             self.graph,
             svc,
@@ -416,7 +421,7 @@ class CapacityController:
             max_hops=self.max_hops,
             transit_node_types=self.transit_node_types,
             available_bw_fn=avail_fn,
-            exclude_link_sequences={degraded_path} if degraded_path else None,
+            exclude_link_sequences=excluded_paths,
         )
 
         issued: list[dict[str, Any]] = []

@@ -651,7 +651,6 @@ class TestM4OnlineAdapter(unittest.TestCase):
             self.assertEqual(runner._sample_rx(ctrl, [sid]), {})
         with patch("b03_offline.online_adapter.time.monotonic", return_value=110):
             self.assertIn(sid, runner._sample_rx(ctrl, [sid]))
-        ctrl.rx_degraded_paths[sid] = stable_path
         candidates = ctrl.find_paths(sid)["candidates"]
         self.assertTrue(candidates)
         self.assertTrue(all(tuple(c["linkIds"]) != stable_path for c in candidates))
@@ -670,11 +669,25 @@ class TestM4OnlineAdapter(unittest.TestCase):
         ctrl = runner.sync_snapshot()
         targets, _, _ = runner._select_target_services(ctrl, [], is_initial_tick=True, check_rx=False)
 
-        self.assertEqual(targets, ["TSV0001"])
+        self.assertEqual(targets, [])
         self.assertEqual(set(ctrl.active_paths.values()), {("L1",)})
         slot, = ctrl.ledger.find_overloaded_slots(ctrl.graph)
         self.assertEqual((slot["capacityBps"], slot["usedBps"]), (5, 6))
         self.assertTrue(ctrl.ledger.independent_verify(ctrl.graph, ctrl.services, ctrl.active_paths, ctrl.active_nodes)["ledgerMatchesActivePaths"])
+
+    def test_only_observed_path_is_never_submitted_again(self) -> None:
+        client = self._multi_service_client()
+        client.get_links.return_value[0]["params"]["bandwidthBps"] = 5
+        for service in client.get_services.return_value:
+            service["path"] = {"segments": [{"type": "link", "id": "L1"}]}
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+
+        record = runner.run_once(tick_idx=1)
+
+        self.assertTrue(record["acted"])
+        self.assertEqual({d["action"] for d in record["decisions"].values()}, {"DEFER"})
+        self.assertEqual(runner.controller.active_paths, dict.fromkeys(record["targetServiceIds"], ("L1",)))
+        client.set_service_path.assert_not_called()
 
     def test_client_headers_auth_rate_limit_retry_and_idempotency(self) -> None:
         """核验鉴权失败 1002、频控 1005 退避重试附带 X-Retry-Of 与路径下发 requestId 幂等。"""
