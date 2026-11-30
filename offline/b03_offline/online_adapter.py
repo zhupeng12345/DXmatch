@@ -1,6 +1,6 @@
 """M4-2 官方仿真环境公开 HTTP API 适配层（纯 Python 标准库）。
 
-严格对齐 `data/仿真环境-参赛包/doc/仿真软件接口.md`：
+对齐参赛包 `doc/仿真软件接口.md`，兼容场景就绪与路径调整状态码：
 1. 统一包络：`{"code": 0, "msg": "ok", "data": {...}, "time": "...", "tsUs": ...}`；
 2. 鉴权与身份：请求头 `X-Open-Token`、`X-Agent-Id`（OpsAgent 与 ResCtlAgent 清晰分离）；
 3. 频控与超时重试：默认 6 秒超时；遇路径冷却 `1004`、频控 `1005`、`2000` 或瞬时超时自动退避重试，
@@ -47,6 +47,9 @@ from .qos import evaluate_path
 
 PATH_COOLDOWN_SEC = 1.05
 MAX_WORK_ORDER_EVENTS = 4
+SIMULATION_WAIT_CODES = {2001, 2002}
+PATH_ADJUSTING_CODE = 2003
+STATUS_POLL_MIN_SEC = 0.5
 
 
 class SimulatorAPIError(RuntimeError):
@@ -120,6 +123,7 @@ class OfficialSimulatorClient:
         body: dict[str, Any] | None = None,
         agent_id: str | None = None,
         correlation_id: str | None = None,
+        retry_codes: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         url = f"{self.api_prefix}{path}"
         if params:
@@ -235,12 +239,14 @@ class OfficialSimulatorClient:
                 endpoint=path,
                 data=payload.get("data"),
             )
+            if code in SIMULATION_WAIT_CODES:
+                raise last_exc from http_error
             if attempt < self.max_retries:
                 # 1004 也用于链路不连通或 QoS 不满足，只有冷却冲突需要等待重试。
                 if code == 1004 and ("操作过于频繁" in message or "cooldown" in message.lower()):
                     time.sleep(PATH_COOLDOWN_SEC)
                     continue
-                if code in {1005, 2000} or status_code in {429, 500, 502, 503, 504}:
+                if code in retry_codes or code in {1005, 2000} or status_code in {429, 500, 502, 503, 504}:
                     time.sleep(self.retry_backoff_sec * (2**attempt))
                     continue
             raise last_exc from http_error
@@ -297,7 +303,9 @@ class OfficialSimulatorClient:
         return self._request("GET", f"/services/{service_id}", agent_id=agent_id)["data"]
 
     def get_service_path(self, service_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
-        return self._request("GET", f"/services/{service_id}/path", agent_id=agent_id)["data"]
+        return self._request(
+            "GET", f"/services/{service_id}/path", agent_id=agent_id, retry_codes=(PATH_ADJUSTING_CODE,)
+        )["data"]
 
     def set_service_path(
         self,
@@ -545,6 +553,8 @@ class OnlineClosedLoopRunner:
         self._last_reroute_at: dict[str, float] = {}
         self._pending_services: set[str] = set()
         self._pending_rx: dict[str, list[str]] = {}
+        self._pending_path: dict[str, Any] | None = None
+        self._snapshot_required = False
 
     def sync_snapshot(self) -> CapacityController:
         """从官方仿真平台拉取最新全量拓扑、链路参数与活跃业务状态，重建内存 CapacityController。"""
@@ -620,6 +630,7 @@ class OnlineClosedLoopRunner:
         self.service_status = service_status
         self.service_actuals = service_actuals
         self.controller = ctrl
+        self._snapshot_required = False
         return ctrl
 
     def _convert_online_events(self, raw_events: Sequence[dict[str, Any]]) -> list[ScriptEvent]:
@@ -794,15 +805,40 @@ class OnlineClosedLoopRunner:
             )
             for key in ("result", "pathId", "effectiveTime", "effectiveTsUs", "reason"):
                 entry[key] = receipt.get(key)
-            if entry["result"] == "accepted":
-                self._last_reroute_at[service.service_id] = time.monotonic()
-                self._rx_windows.pop(service.service_id, None)
         except SimulatorAPIError as exc:
-            entry.update(result="error", errorCode=exc.code, reason=str(exc))
+            result = "deferred" if exc.code in SIMULATION_WAIT_CODES else "error"
+            entry.update(result=result, errorCode=exc.code, reason=str(exc))
         finally:
             self._last_path_submission_at[link_ids] = time.monotonic()
         self.submission_logs.append(entry)
         return entry
+
+    def _confirm_path(self, submission: dict[str, Any]) -> dict[str, Any]:
+        sid = submission["serviceId"]
+        try:
+            path = self.client.get_service_path(sid, agent_id=self.resctl_agent.agent_id)
+        except SimulatorAPIError as exc:
+            if exc.code in SIMULATION_WAIT_CODES or exc.code == PATH_ADJUSTING_CODE:
+                return {"status": "pending", "code": exc.code}
+            if exc.code == 1003 or (exc.code is None and exc.http_status == 404):
+                return {"status": "unavailable", "code": exc.code}
+            raise
+
+        actual_links = list(_extract_link_ids_from_path(path) or ())
+        path_id = path.get("pathId") if path else None
+        expected_id = submission.get("pathId")
+        matching_id = not expected_id or not path_id or expected_id == path_id
+        confirmed = actual_links == submission["linkIds"] and matching_id
+        if confirmed:
+            self._last_reroute_at[sid] = time.monotonic()
+            self._rx_windows.pop(sid, None)
+        return {
+            "status": "confirmed" if confirmed else "mismatch",
+            "pathId": path_id,
+            "linkIds": actual_links,
+            "effectiveTime": path.get("effectiveTime") if path else None,
+            "effectiveTsUs": path.get("effectiveTsUs") if path else None,
+        }
 
     @staticmethod
     def _summarize_backend_stats(work_orders: list[dict[str, Any]]) -> dict[str, Any]:
@@ -825,32 +861,48 @@ class OnlineClosedLoopRunner:
 
     def run_once(self, *, tick_idx: int, is_initial_tick: bool = False) -> dict[str, Any]:
         """执行单轮「事件轮询 → 快照同步 → 双智能体决策 → 路径下发」。"""
-        poll_resp = self.client.poll_events(
-            since_ts_us=self.since_ts_us,
-            limit=100,
-            agent_id=self.ops_agent.agent_id,
-        )
-        raw_events = list(poll_resp.get("events") or [])
-        next_cursor = int(poll_resp.get("nextSinceTsUs") or self.since_ts_us)
-        is_initial_tick = is_initial_tick or self.controller is None
-        check_rx = self.config.enable_rx_trigger and (
-            is_initial_tick
-            or self._last_rx_check_at is None
-            or time.monotonic() - self._last_rx_check_at >= self.config.rx_check_interval_sec
-        )
-
-        needs_snapshot = bool(raw_events) or is_initial_tick or check_rx
-        if not needs_snapshot and not self._pending_services:
-            self.since_ts_us = max(self.since_ts_us, next_cursor)
-            return {
-                "tick": tick_idx,
-                "eventsCount": 0,
-                "acted": False,
-                "submissions": [],
+        record = {"tick": tick_idx, "eventsCount": 0, "acted": False, "submissions": []}
+        if self._pending_path is not None:
+            submission = self._pending_path
+            confirmation = self._confirm_path(submission)
+            submission["confirmation"] = confirmation
+            record["pathConfirmation"] = {
+                "serviceId": submission["serviceId"], "requestId": submission["requestId"], **confirmation,
             }
+            if confirmation["status"] == "pending":
+                record["waitCode"] = confirmation["code"]
+                return record
+            self._pending_path = None
 
-        ctrl = self.sync_snapshot() if needs_snapshot else self.controller
+        try:
+            poll_resp = self.client.poll_events(
+                since_ts_us=self.since_ts_us,
+                limit=100,
+                agent_id=self.ops_agent.agent_id,
+            )
+            raw_events = list(poll_resp.get("events") or [])
+            next_cursor = int(poll_resp.get("nextSinceTsUs") or self.since_ts_us)
+            is_initial_tick = is_initial_tick or self.controller is None
+            check_rx = self.config.enable_rx_trigger and (
+                is_initial_tick
+                or self._last_rx_check_at is None
+                or time.monotonic() - self._last_rx_check_at >= self.config.rx_check_interval_sec
+            )
+
+            needs_snapshot = bool(raw_events) or is_initial_tick or check_rx or self._snapshot_required
+            if not needs_snapshot and not self._pending_services:
+                self.since_ts_us = max(self.since_ts_us, next_cursor)
+                return record
+
+            ctrl = self.sync_snapshot() if needs_snapshot else self.controller
+        except SimulatorAPIError as exc:
+            if exc.code not in SIMULATION_WAIT_CODES:
+                raise
+            self._snapshot_required = True
+            record["waitCode"] = exc.code
+            return record
         assert ctrl is not None
+        record["eventsCount"] = len(raw_events)
         self.since_ts_us = max(self.since_ts_us, next_cursor)
         target_sids, newly_added, rx_degraded = self._select_target_services(
             ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
@@ -868,12 +920,7 @@ class OnlineClosedLoopRunner:
         self._pending_services.clear()
 
         if not target_sids:
-            return {
-                "tick": tick_idx,
-                "eventsCount": len(raw_events),
-                "acted": False,
-                "submissions": [],
-            }
+            return record
 
         script_events = self._convert_online_events(raw_events)
         time_sec = script_events[-1].time if script_events else 0
@@ -930,19 +977,38 @@ class OnlineClosedLoopRunner:
                 submission = self._submit_path(tick_idx, ctrl.services[sid], link_ids)
                 submissions.append(submission)
                 if submission["result"] == "accepted":
-                    continue
-                # 本批剩余路径可能依赖被拒变更释放的带宽，重新同步后再决策。
+                    confirmation = self._confirm_path(submission)
+                    submission["confirmation"] = confirmation
+                    if confirmation["status"] == "confirmed":
+                        continue
+                    if confirmation["status"] == "pending":
+                        self._pending_path = submission
+                        record["waitCode"] = confirmation["code"]
+                elif submission["result"] == "deferred":
+                    record["waitCode"] = submission["errorCode"]
+
+                # 剩余路径可能依赖本次变更释放的带宽，须以平台快照重新决策。
                 unsubmitted = [remaining_sid for remaining_sid, _ in pending_paths[idx + 1 :]]
+                if submission["result"] == "deferred":
+                    unsubmitted.insert(0, sid)
                 pending.extendleft(reversed(unsubmitted))
                 for remaining_sid in unsubmitted:
                     del decisions[remaining_sid]
-                ctrl = self.sync_snapshot()
+                self._snapshot_required = True
+                if "waitCode" not in record:
+                    try:
+                        ctrl = self.sync_snapshot()
+                    except SimulatorAPIError as exc:
+                        if exc.code not in SIMULATION_WAIT_CODES:
+                            raise
+                        record["waitCode"] = exc.code
+                break
+            if "waitCode" in record:
                 break
 
         self._pending_services.update(pending)
         tick_record = {
-            "tick": tick_idx,
-            "eventsCount": len(raw_events),
+            **record,
             "eventIds": [e.get("eventId") for e in raw_events],
             "acted": True,
             "targetServiceIds": target_sids,
@@ -995,22 +1061,27 @@ class OnlineClosedLoopRunner:
                 break
             ticks_executed += 1
             rec = self.run_once(tick_idx=tick_idx, is_initial_tick=(tick_idx == 1))
-            if trace_file is not None and rec.get("acted"):
+            if trace_file is not None and (rec["acted"] or "waitCode" in rec or "pathConfirmation" in rec):
                 with trace_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
             if (
                 self.config.stop_when_no_active_services
+                and "waitCode" not in rec
                 and self.service_status
                 and all(st in {"stopped", "finished"} for st in self.service_status.values())
             ):
                 break
 
-            if tick_idx < self.config.max_ticks and self.config.poll_interval_sec > 0:
-                time.sleep(self.config.poll_interval_sec)
+            delay = self.config.poll_interval_sec
+            if "waitCode" in rec:
+                delay = max(delay, STATUS_POLL_MIN_SEC)
+            if tick_idx < self.config.max_ticks and delay > 0:
+                time.sleep(delay)
 
         accepted_count = sum(1 for s in self.submission_logs if s.get("result") == "accepted")
-        rejected_count = sum(1 for s in self.submission_logs if s.get("result") != "accepted")
+        deferred_count = sum(1 for s in self.submission_logs if s.get("result") == "deferred")
+        confirmed_count = sum(1 for s in self.submission_logs if s.get("confirmation", {}).get("status") == "confirmed")
         fallback_count = sum(
             1
             for t in self.tick_logs
@@ -1028,7 +1099,10 @@ class OnlineClosedLoopRunner:
             "actedTicks": len(self.tick_logs),
             "totalSubmissions": len(self.submission_logs),
             "acceptedSubmissions": accepted_count,
-            "rejectedOrErrorSubmissions": rejected_count,
+            "confirmedSubmissions": confirmed_count,
+            "unconfirmedAcceptedSubmissions": accepted_count - confirmed_count,
+            "deferredSubmissions": deferred_count,
+            "rejectedOrErrorSubmissions": len(self.submission_logs) - accepted_count - deferred_count,
             "fallbackTriggerCount": fallback_count,
             "totalIllegalAttempts": sum(t["illegalAttempts"] for t in self.tick_logs),
             "totalExecutedIllegalMutations": total_illegal_exec,

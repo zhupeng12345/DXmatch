@@ -35,7 +35,10 @@ class TestP1TimelineReplay(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.project_root = find_project_root(Path(__file__).resolve().parent)
         cls.sce01_dir = cls.project_root / "data/data/scenarios/sce20261010-conf02/sce01"
-        cls.sim_sce01_dir = cls.project_root / "data/仿真环境-参赛包/simulator/data/scenarios/sce20261031-conf02/sce01"
+        scene = "simulator/data/scenarios/sce20261031-conf02/sce01"
+        pack_names = ("仿真环境-参赛包-新版", "仿真环境-参赛包", "仿真环境-参赛包-旧")
+        scene_dirs = [cls.project_root / "data" / pack / scene for pack in pack_names]
+        cls.sim_sce01_dir = next((path for path in scene_dirs if path.is_dir()), scene_dirs[0])
 
     def test_script01_candidate3_reroutes_and_candidate2_stays_untouched(self) -> None:
         """对照实验：script-01 第 180 秒候选 3 触发换路，候选 2 保持原路不变。"""

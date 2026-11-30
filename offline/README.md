@@ -69,6 +69,12 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765
 python3 -m unittest discover -s tests -v
 ```
 
+## 在线仿真接口
+
+`run-online` 兼容 2026 年 11 月 27 日的接口更新。收到 `2001` 或 `2002` 时等待场景就绪并重新读取快照。提交路径后查询实际链路顺序，收到 `2003` 时退避复查。在线摘要中的 `acceptedSubmissions` 表示受理次数，`confirmedSubmissions` 表示已确认生效次数。运行轨迹保留等待状态和最终确认结果。
+
+部署容器在同一场景内遇到控制进程异常退出时最多重启三次，每次的轨迹和摘要保存在该场景的独立 `restart-*` 子目录中。
+
 ## 目录结构
 
 ```text

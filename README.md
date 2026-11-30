@@ -34,7 +34,9 @@
 | **M4/M5-1/M5-2 官方真机闭环与在线调优** | 打通官方 Docker `10000`/`10100` 仿真平台、`10110` 网关与 `10010` 评估平台；支持 `1004` 冷却退避、3% 带宽余量、双窗 RX 主动触发、按业务分片派发与 M4-3 规则兜底 | **10010 模型选型 15.0 / 15.0 满分**；同脚本三组对照中共享调优组故障后 RX 达标率 **24.33%**（控制组 10.17%），10010 业务原始值 **40.94%**，受理 **3/3、兜底 0、非法 0** | `offline/b03_offline/online_adapter.py`、`offline/reports/b03_official_ab_20261130.json` |
 | **可视化沙盘 + 380MB 实机对决（M5-4）** | Linear Dark / Vercel Light 双主题推演台：**5 个四幕动画小故事** + **150 套脚本专家沙盘** + **380 MB 0.5B-SFT-v2 答辩实时对决与 Pareto 看板** | 浏览器一键实机对决，离线优雅降级 | `offline/b03_offline/web_server.py`、`offline/web/index.html` |
 | **参赛报告与一键打包体系** | 官方 Word 模板自动填充与去重排版导出（设计方案 + 实验报告）+ 代码包 / 模型服务包 / 实验留痕材料包一键打包与镜像健康检查 | 已按正式编号 **`B03-20261115-0016`** 导出 5 件正式提交物 | `offline/deploy/`、`offline/scripts/export_b03_reports.py`、`package_b03.py` |
-| **自动化单元测试** | 覆盖 P0 / P1 / P2 / P3 / M4 / M5 全链路核心逻辑 | **52 / 52 PASS**（约 13.5 秒跑完） | `offline/tests/` |
+| **自动化单元测试** | 覆盖 P0 / P1 / P2 / P3 / M4 / M5 全链路核心逻辑和新版仿真接口 | **57 / 57 PASS** | `offline/tests/` |
+
+在线控制已适配 2026 年 11 月 27 日发布的仿真接口。遇到 `2001` 或 `2002` 时等待场景就绪，收到 `2003` 时复查路径，确认生效后再继续下发依赖该变更的操作。在线运行摘要的 `acceptedSubmissions` 记录仿真器受理次数，`confirmedSubmissions` 记录已查实生效的次数。
 
 ### 关键实测成绩单（M5-3 极限轻量化 Pareto 前沿 · 32 题盲测）
 
@@ -117,14 +119,16 @@ DXmatch/
 └── TASKS.md
 ```
 
-### 第 2 步：跑通 52 个单元测试（纯 Python 标准库，0 第三方依赖）
+新版仿真环境参赛包解压到 `data/仿真环境-参赛包-新版/`，其中 `simulator/data/scenarios/` 用于验证官方脚本。
+
+### 第 2 步：跑通 57 个单元测试（纯 Python 标准库，0 第三方依赖）
 
 ```bash
 cd offline
 python3 -m unittest discover -s tests -v
 ```
 
-看到 `Ran 52 tests ... OK`，说明你的本地环境已经 100% 正常！
+看到 `Ran 57 tests ... OK` 表示本地回归测试通过。
 
 ### 第 3 步：启动可视化网页沙盘 + 380 MB 实机对决
 
@@ -147,7 +151,7 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765 \
 
 ## 五、团队 Git 协作约定（你改 `main`，队友改分支）
 
-- **`main` 分支**：由队长维护，**始终保持 52/52 单测全绿**，只放验证通过的稳定代码。
+- **`main` 分支**：由队长维护，只合入通过完整回归测试的更新。
 - **队友开发**：每人从最新 `main` 切自己的功能分支（如 `feat/online-adapter`、`feat/web-llm-demo`、`feat/long-horizon-eval`、`docs/report`），开发完后通过 Pull Request 或队长合并回 `main`。
 - **三条红线**：
   1. 绝不修改 `data/` 和 `赛题/` 里的任何官方文件；

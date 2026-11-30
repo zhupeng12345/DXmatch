@@ -73,6 +73,9 @@ class _MockOfficialSimulatorState:
         self.vanished_service: str | None = None
         self.path_cooldown_errors = 0
         self.path_requests: list[dict[str, Any]] = []
+        self.environment_errors: dict[tuple[str, str], list[int]] = {}
+        self.path_adjustment_reads = 0
+        self.reported_path_id: str | None = None
 
     def trigger_degrade_event(self) -> None:
         if self.degrade_applied:
@@ -141,11 +144,20 @@ def _start_mock_simulator(
                 return False
             return True
 
+        def _environment_wait(self, path: str) -> bool:
+            codes = state.environment_errors.get((self.command, path))
+            if codes:
+                self._send_envelope(codes.pop(0), "scene is not ready", None, status=503)
+                return True
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
             if not self._check_auth_and_record(path):
+                return
+            if self._environment_wait(path):
                 return
 
             if path == "/api/open/v1/time":
@@ -228,6 +240,20 @@ def _start_mock_simulator(
                 self._send_envelope(1003, "service not found", None, status=404)
                 return
 
+            if path == f"/api/open/v1/services/{state.svc.service_id}/path":
+                data = {
+                    "serviceId": state.svc.service_id,
+                    "pathId": state.reported_path_id or state.current_path_id,
+                    "segments": [{"type": "link", "id": lid} for lid in state.current_path],
+                    "effectiveTime": "10:06:03.510000",
+                }
+                if state.path_adjustment_reads:
+                    state.path_adjustment_reads -= 1
+                    self._send_envelope(2003, "path adjustment in progress", data)
+                else:
+                    self._send_envelope(0, "ok", data)
+                return
+
             if path == f"/api/open/v1/services/{state.svc.service_id}":
                 self._send_envelope(
                     0,
@@ -295,6 +321,8 @@ def _start_mock_simulator(
 
             if path == f"/api/open/v1/services/{state.svc.service_id}/path":
                 state.path_requests.append(body)
+                if self._environment_wait(path):
+                    return
                 if state.path_cooldown_errors:
                     state.path_cooldown_errors -= 1
                     self._send_envelope(
@@ -363,6 +391,87 @@ class TestM4OnlineAdapter(unittest.TestCase):
         vanished_call = next(log for log in client.call_log if log["path"].endswith("/BGV0006"))
         self.assertEqual((vanished_call["httpStatus"], vanished_call["code"]), (404, 1003))
 
+    def test_waits_for_scene_start_and_snapshot_initialization(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        state.environment_errors[("GET", "/api/open/v1/events")] = [2001]
+        state.environment_errors[("GET", "/api/open/v1/topology")] = [2002]
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+
+        for tick, code in ((1, 2001), (2, 2002)):
+            record = runner.run_once(tick_idx=tick)
+            self.assertEqual(record["waitCode"], code)
+            self.assertFalse(record["acted"])
+            self.assertEqual(runner.since_ts_us, 0)
+            self.assertIsNone(runner.controller)
+            self.assertEqual(state.path_requests, [])
+
+        record = runner.run_once(tick_idx=3)
+        self.assertEqual(record["eventIds"], ["EVT001"])
+        self.assertEqual(record["submissions"][0]["confirmation"]["status"], "confirmed")
+
+    def test_defers_mutation_if_scene_is_initializing(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        endpoint = f"/api/open/v1/services/{state.svc.service_id}/path"
+        state.environment_errors[("POST", endpoint)] = [2002]
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+
+        first = runner.run_once(tick_idx=1)
+        self.assertEqual(first["waitCode"], 2002)
+        self.assertEqual(first["submissions"][0]["result"], "deferred")
+        self.assertEqual(len(state.path_requests), 1)
+        self.assertEqual(state.path_receipts, {})
+
+        with patch("b03_offline.online_adapter.time.sleep"):
+            second = runner.run_once(tick_idx=2)
+        self.assertEqual(second["eventsCount"], 0)
+        self.assertEqual(second["submissions"][0]["confirmation"]["status"], "confirmed")
+        self.assertEqual(len(state.path_requests), 2)
+        self.assertEqual(len(state.path_receipts), 1)
+
+    def test_pending_path_is_confirmed_later_without_reposting(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        state.path_adjustment_reads = 2
+        client = self._mock_client(state, max_retries=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                poll_interval_sec=0, max_ticks=2, out_dir=Path(tmpdir),
+            ))
+            with patch("b03_offline.online_adapter.time.sleep") as sleep:
+                summary = runner.run()
+            trace = [json.loads(line) for line in Path(summary["traceFile"]).read_text().splitlines()]
+
+        self.assertEqual(len(state.path_requests), 1)
+        self.assertEqual(trace[0]["submissions"][0]["confirmation"], {"status": "pending", "code": 2003})
+        self.assertFalse(trace[1]["acted"])
+        self.assertEqual(trace[1]["pathConfirmation"]["status"], "confirmed")
+        self.assertEqual(trace[1]["pathConfirmation"]["effectiveTime"], "10:06:03.510000")
+        self.assertEqual(summary["confirmedSubmissions"], 1)
+        self.assertEqual(summary["unconfirmedAcceptedSubmissions"], 0)
+        reads = [c for c in client.call_log if c["method"] == "GET" and c["path"].endswith("/path")]
+        self.assertEqual([c["code"] for c in reads], [2003, 2003, 0])
+        self.assertIsNotNone(reads[1]["retryOf"])
+        self.assertEqual(sleep.call_args_list, [call(0.5), call(0.5)])
+
+    def test_observed_path_id_must_match_the_accepted_path(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        state.reported_path_id = "P99999"
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(max_ticks=1))
+
+        summary = runner.run()
+
+        self.assertEqual(summary["acceptedSubmissions"], 1)
+        self.assertEqual(summary["confirmedSubmissions"], 0)
+        self.assertEqual(summary["unconfirmedAcceptedSubmissions"], 1)
+        self.assertEqual(summary["submissions"][0]["confirmation"]["status"], "mismatch")
+        self.assertEqual(len(state.path_requests), 1)
+
     def test_set_service_path_retries_on_1004_cooldown(self) -> None:
         state = _MockOfficialSimulatorState(self.project_root)
         client = self._mock_client(state, max_retries=2)
@@ -420,6 +529,7 @@ class TestM4OnlineAdapter(unittest.TestCase):
         }
         client.get_services.return_value = list(services.values())
         client.get_service_detail.side_effect = lambda sid, *, agent_id: services[sid]
+        client.get_service_path.return_value = {"segments": [{"type": "link", "id": "L1"}]}
         client.next_request_id.side_effect = ["request-1", "request-2", "request-3"]
         client.set_service_path.return_value = {"result": "accepted"}
         return client

@@ -7,8 +7,23 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
+
+
+MAX_RESTARTS = 3
+
+
+def allocate_output(session_dir):
+    """Keep the traces of each controller process in a distinct directory."""
+    target = session_dir
+    attempt = 0
+    while True:
+        try:
+            target.mkdir(parents=True)
+            return target
+        except FileExistsError:
+            attempt += 1
+            target = session_dir / f"restart-{attempt:02d}"
 
 
 def main():
@@ -17,6 +32,8 @@ def main():
     metadata_url = os.environ["B03_UI_URL"].rstrip("/") + "/sdn-ui/meta"
     process = None
     previous_session = None
+    restart_count = 0
+    next_start = None
     try:
         while True:
             try:
@@ -31,9 +48,24 @@ def main():
                 stop(process)
                 process = None
             if active and current_session != previous_session:
+                previous_session = current_session
+                restart_count = 0
+                next_start = time.monotonic()
+            if active and process is not None:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    process = None
+                    if exit_code != 0 and restart_count < MAX_RESTARTS:
+                        restart_count += 1
+                        delay = 2 ** restart_count
+                        next_start = time.monotonic() + delay
+                        print(f"Controller exited ({exit_code}); restart {restart_count}/{MAX_RESTARTS} in {delay}s", flush=True)
+                    elif exit_code != 0:
+                        print(f"Controller exited ({exit_code}); restart limit reached for {current_session[0]}", flush=True)
+
+            if active and next_start is not None and time.monotonic() >= next_start:
                 identifier, t0 = current_session
-                target = Path("output") / f"{identifier}-{t0}"
-                target.mkdir(parents=True, exist_ok=True)
+                target = allocate_output(Path("output") / f"{identifier}-{t0}")
                 command = [
                     sys.executable, "-m", "b03_offline", "run-online", "--project-root", ".",
                     "--ops-agent-url", "http://ops-agent:8080", "--sim-url", os.environ["B03_SIM_URL"],
@@ -49,7 +81,7 @@ def main():
                 if os.environ.get("B03_RX_TRIGGER") == "1":
                     command.append("--enable-rx-trigger")
                 process = subprocess.Popen(command)
-                previous_session = current_session
+                next_start = None
             time.sleep(2)
     finally:
         if process is not None:
