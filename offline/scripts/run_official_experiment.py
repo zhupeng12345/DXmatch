@@ -56,11 +56,11 @@ def main():
     scene = dict(suite=args.suite, scene=args.scene, script=args.script)
     initial = request(http, ui + "meta")
     if args.attach_start:
-        if initial.get("job", {}).get("action") != "start" or initial.get("last") is None:
+        if (initial.get("job") or {}).get("action") != "start" or initial.get("last") is None:
             parser.error("there is no pending start to attach to")
         if any(initial["last"].get(key) != value for key, value in scene.items()):
             parser.error("pending start is for a different script")
-    elif initial["run"]["status"] != "idle" or initial.get("job", {}).get("phase") not in (None, "done", "error"):
+    elif initial["run"]["status"] != "idle" or (initial.get("job") or {}).get("phase") not in (None, "done", "error"):
         parser.error("simulator is busy")
 
     signal.signal(signal.SIGTERM, interrupt)
@@ -69,18 +69,24 @@ def main():
     try:
         if not args.attach_start:
             save("start.json", request(http, ui + "start", scene))
+        started = True
         start_deadline = time.monotonic() + 625
         while time.monotonic() < start_deadline:
-            meta = request(http, ui + "meta")
+            try:
+                meta = request(http, ui + "meta")
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (502, 503, 504):
+                    raise
+                time.sleep(1)
+                continue
             run = meta["run"]
             if run.get("status") == "running" and (run.get("suiteId"), run.get("scenarioId"), run.get("scriptId")) == tuple(scene.values()):
                 break
-            if meta.get("job", {}).get("phase") == "error":
+            if (meta.get("job") or {}).get("phase") == "error":
                 raise RuntimeError(meta["job"].get("detail", "failed to start"))
             time.sleep(0.5)
         else:
             raise TimeoutError("simulator did not begin the experiment")
-        started = True
         log_path = args.logs.resolve() / args.suite / args.scene / args.script / run["instanceId"]
         save("instance.json", run)
         print(f"Running {run['instanceId']}", flush=True)
