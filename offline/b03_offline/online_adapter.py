@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -35,6 +36,7 @@ from .agents import (
 from .capacity import (
     CAPACITY_MODE_UNDIRECTED,
     PRIORITY_POLICY_ONLY,
+    PRIORITY_POLICY_TEST_FIRST,
     CapacityController,
     service_priority_key,
 )
@@ -44,6 +46,7 @@ from .qos import evaluate_path
 
 
 PATH_COOLDOWN_SEC = 1.05
+MAX_WORK_ORDER_EVENTS = 4
 
 
 class SimulatorAPIError(RuntimeError):
@@ -442,7 +445,7 @@ def check_actual_rx_violations(
     bw_margin_ratio: float = 0.90,
 ) -> list[str]:
     """检查在线接收端 `actual` 秒级实测统计是否劣化（M5-1 可继续精调阈值）。"""
-    if not actual or not isinstance(actual, dict):
+    if not actual or not isinstance(actual, dict) or actual.get("packetsExpected") == 0:
         return []
     violations: list[str] = []
     req = service.requirement
@@ -486,12 +489,24 @@ class OnlineRunnerConfig:
     out_dir: Path | None = None
     chunk_size: int = 1
     rx_check_interval_sec: float = 10.0
+    instance_id: str | None = None
+    t0_ts_us: int | None = None
+    bandwidth_headroom: float = 0
+    rx_confirmation_windows: int = 2
+    rx_reroute_cooldown_sec: float = 20
+    max_work_orders_per_tick: int | None = None
 
     def __post_init__(self) -> None:
         if self.chunk_size not in (1, 2):
             raise ValueError("chunk_size 必须为 1 或 2")
         if not self.rx_check_interval_sec > 0:
             raise ValueError("rx_check_interval_sec 必须大于 0")
+        if not 0 <= self.bandwidth_headroom <= 1:
+            raise ValueError("bandwidth_headroom 必须在 [0, 1] 内")
+        if self.rx_confirmation_windows < 1 or not self.rx_reroute_cooldown_sec >= 0:
+            raise ValueError("RX 确认窗口数必须大于 0，换路冷却时间必须非负")
+        if self.max_work_orders_per_tick is not None and self.max_work_orders_per_tick < 1:
+            raise ValueError("每轮工单上限必须大于 0")
 
 
 class OnlineClosedLoopRunner:
@@ -504,10 +519,11 @@ class OnlineClosedLoopRunner:
         *,
         fallback_backend: DecisionBackend | None = None,
         config: OnlineRunnerConfig | None = None,
+        ops_agent: OpsAgent | None = None,
     ) -> None:
         self.client = client
         self.config = config or OnlineRunnerConfig()
-        self.ops_agent = OpsAgent()
+        self.ops_agent = ops_agent or OpsAgent()
         effective_backend = backend
         if fallback_backend is not None and not isinstance(backend, FallbackDecisionBackend):
             effective_backend = FallbackDecisionBackend(backend, fallback_backend)
@@ -517,14 +533,18 @@ class OnlineClosedLoopRunner:
         self.service_status: dict[str, str] = {}
         self.service_actuals: dict[str, dict[str, Any]] = {}
         self.last_seen_service_ids: set[str] = set()
-        self.since_ts_us: int = 0
-        self.t0_ts_us: int | None = None
-        self.instance_id: str | None = None
+        self.t0_ts_us = self.config.t0_ts_us
+        self.since_ts_us = max(0, (self.t0_ts_us or 0) - 1)
+        self.instance_id = self.config.instance_id
         self.tick_logs: list[dict[str, Any]] = []
         self.submission_logs: list[dict[str, Any]] = []
         self._event_seq = 0
         self._last_rx_check_at: float | None = None
         self._last_path_submission_at: dict[tuple[str, ...], float] = {}
+        self._rx_windows: dict[str, tuple[tuple[str, ...], int]] = {}
+        self._last_reroute_at: dict[str, float] = {}
+        self._pending_services: set[str] = set()
+        self._pending_rx: dict[str, list[str]] = {}
 
     def sync_snapshot(self) -> CapacityController:
         """从官方仿真平台拉取最新全量拓扑、链路参数与活跃业务状态，重建内存 CapacityController。"""
@@ -581,19 +601,16 @@ class OnlineClosedLoopRunner:
             max_candidates=self.config.max_candidates,
             max_expansions=self.config.max_expansions,
             max_hops=self.config.max_hops,
+            bandwidth_headroom=self.config.bandwidth_headroom,
         )
         ctrl.state_version = prev_version + 1
 
-        # 按优先级登记在线已有路径的带宽预留（保持与仿真器现状一致）
-        for sid in sorted(
-            initial_paths.keys(),
-            key=lambda s: service_priority_key(services_map[s], self.config.priority_policy),
-        ):
-            links_tuple = initial_paths[sid]
+        # 已生效的路径可能已超容，仍需记入账本，才可识别并处理争用。
+        for sid, links_tuple in initial_paths.items():
             svc = services_map[sid]
             ev = evaluate_path(ctrl.graph, svc, links_tuple, require_simple=True)
             if not ev.structural_errors:
-                ctrl.ledger.reserve_path(ctrl.graph, svc, ev.link_ids, ev.node_ids)
+                ctrl.ledger.reserve_observed_path(svc, ev.link_ids, ev.node_ids)
                 ctrl.active_paths[sid] = ev.link_ids
                 ctrl.active_nodes[sid] = ev.node_ids
             else:
@@ -644,24 +661,19 @@ class OnlineClosedLoopRunner:
         newly_added = {sid for sid in managed_sids if sid not in self.last_seen_service_ids}
         self.last_seen_service_ids.update(managed_sids)
 
-        changed_links: set[str] = set()
-        changed_nodes: set[str] = set()
         changed_services: set[str] = set()
+        changed_topology = False
         has_recovery = False
 
         for raw in raw_events:
             ev_type = str(raw.get("type") or "")
             payload = raw.get("payload") or {}
             if ev_type == "link_state_changed":
-                lid = str(payload.get("linkId") or "")
-                if lid:
-                    changed_links.add(lid)
+                changed_topology = True
                 if str(payload.get("event") or "").lower() in {"up", "link_up", "recover"}:
                     has_recovery = True
             elif ev_type == "node_state_changed":
-                nid = str(payload.get("nodeId") or "")
-                if nid:
-                    changed_nodes.add(nid)
+                changed_topology = True
                 if str(payload.get("state") or "").lower() == "online":
                     has_recovery = True
             elif ev_type == "service_state_changed":
@@ -669,60 +681,90 @@ class OnlineClosedLoopRunner:
                 if sid:
                     changed_services.add(sid)
 
-        overloaded_links = {
-            slot["linkId"] for slot in ctrl.ledger.find_overloaded_slots(ctrl.graph)
-        }
-        rx_degraded: dict[str, list[str]] = {}
+        overloaded_slots = ctrl.ledger.find_overloaded_slots(ctrl.graph)
+        overloaded_service_ids = {sid for slot in overloaded_slots for sid in slot["serviceIds"]}
+        if overloaded_slots and ctrl.priority_policy == PRIORITY_POLICY_TEST_FIRST:
+            # 用独立账本计算应分流的低优业务。真实预留只有在路径生效后才变更。
+            evictions = deepcopy(ctrl.ledger).evict_overloaded_services(
+                ctrl.graph, ctrl.services, priority_policy=ctrl.priority_policy,
+            )
+            overloaded_service_ids = {row["serviceId"] for row in evictions}
+        rx_degraded = self._sample_rx(ctrl, managed_sids) if check_rx else {}
         targets: set[str] = set()
 
         for sid in managed_sids:
             svc = ctrl.services[sid]
             cur_links = ctrl.active_paths.get(sid)
-            cur_nodes = ctrl.active_nodes.get(sid) or ()
 
-            # 1) 尚无路径的业务，或运行期动态新接入的业务（首轮快照已有健康初始路径的业务无需打扰）
             if cur_links is None:
                 if is_initial_tick or sid in newly_added or sid in changed_services or has_recovery:
                     targets.add(sid)
-                    continue
-            elif (not is_initial_tick) and sid in newly_added:
-                targets.add(sid)
                 continue
 
-            # 2) 端点/经过链路/经过节点受事件波及
-            if (
-                svc.src_node_id in changed_nodes
-                or svc.dst_node_id in changed_nodes
-                or (cur_links and any(lid in changed_links for lid in cur_links))
-                or any(nid in changed_nodes for nid in cur_nodes)
-                or sid in changed_services
-            ):
-                targets.add(sid)
+            # 健康路径由快照直接核验，正常状态变更不要求模型重复确认。
+            ev = evaluate_path(ctrl.graph, svc, cur_links, require_simple=True)
+            if not ev.passed or sid in overloaded_service_ids:
+                if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
+                    targets.add(sid)
+                rx_degraded.pop(sid, None)
                 continue
 
-            # 3) 当前路径已经超载或配置 QoS 不达标
-            if cur_links:
-                ev = evaluate_path(ctrl.graph, svc, cur_links, require_simple=True)
-                if not ev.passed or any(lid in overloaded_links for lid in cur_links):
-                    targets.add(sid)
-                    continue
-
-            # 4) 可选：基于在线接收端 actual (rx) 实测指标劣化触发主动重路由
-            if check_rx:
-                rx_viols = check_actual_rx_violations(
-                    svc,
-                    self.service_actuals.get(sid),
-                    bw_margin_ratio=self.config.rx_bw_margin_ratio,
-                )
-                if rx_viols:
-                    rx_degraded[sid] = rx_viols
-                    targets.add(sid)
+            if sid in rx_degraded:
+                targets.add(sid)
 
         ordered = sorted(
             targets,
             key=lambda sid: service_priority_key(ctrl.services[sid], ctrl.priority_policy),
         )
         return ordered, newly_added, rx_degraded
+
+    def _sample_rx(self, ctrl: CapacityController, service_ids: Sequence[str]) -> dict[str, list[str]]:
+        now = time.monotonic()
+        windows: dict[str, tuple[tuple[str, ...], int]] = {}
+        confirmed: dict[str, list[str]] = {}
+        for sid in service_ids:
+            path = ctrl.active_paths.get(sid)
+            if not path or self.service_status.get(sid) != "running":
+                continue
+            violations = check_actual_rx_violations(
+                ctrl.services[sid], self.service_actuals.get(sid),
+                bw_margin_ratio=self.config.rx_bw_margin_ratio,
+            )
+            if not violations:
+                continue
+            previous_path, previous_count = self._rx_windows.get(sid, ((), 0))
+            count = previous_count + 1 if path == previous_path else 1
+            windows[sid] = (path, count)
+            cooldown = now - self._last_reroute_at.get(sid, -float("inf"))
+            if count >= self.config.rx_confirmation_windows and cooldown >= self.config.rx_reroute_cooldown_sec:
+                confirmed[sid] = violations
+        self._rx_windows = windows
+        return confirmed
+
+    @staticmethod
+    def _work_order_events(
+        events: Sequence[ScriptEvent], ctrl: CapacityController, service_ids: Sequence[str]
+    ) -> list[ScriptEvent]:
+        service_links = {lid for sid in service_ids for lid in ctrl.active_paths.get(sid) or ()}
+        service_nodes = {nid for sid in service_ids for nid in ctrl.active_nodes.get(sid) or ()}
+        for sid in service_ids:
+            service = ctrl.services[sid]
+            service_nodes.update((service.src_node_id, service.dst_node_id))
+
+        relevant = [
+            event for event in events
+            if event.attrs.get("serviceId") in service_ids
+            or event.attrs.get("linkId") in service_links
+            or event.attrs.get("nodeId") in service_nodes
+        ]
+        # 状态快照已包含当前参数，工单只传最近的相关事件和标识。
+        keys = {"eventId", "tsUs", "linkId", "nodeId", "serviceId", "event", "status", "state", "pathChanged"}
+        return [
+            ScriptEvent(event.index, event.time, event.event_type, {
+                key: value for key, value in event.attrs.items() if key in keys
+            })
+            for event in relevant[-MAX_WORK_ORDER_EVENTS:]
+        ]
 
     def _submit_path(
         self, tick_idx: int, service: Service, link_ids: tuple[str, ...]
@@ -752,6 +794,9 @@ class OnlineClosedLoopRunner:
             )
             for key in ("result", "pathId", "effectiveTime", "effectiveTsUs", "reason"):
                 entry[key] = receipt.get(key)
+            if entry["result"] == "accepted":
+                self._last_reroute_at[service.service_id] = time.monotonic()
+                self._rx_windows.pop(service.service_id, None)
         except SimulatorAPIError as exc:
             entry.update(result="error", errorCode=exc.code, reason=str(exc))
         finally:
@@ -794,7 +839,8 @@ class OnlineClosedLoopRunner:
             or time.monotonic() - self._last_rx_check_at >= self.config.rx_check_interval_sec
         )
 
-        if not raw_events and not is_initial_tick and not check_rx:
+        needs_snapshot = bool(raw_events) or is_initial_tick or check_rx
+        if not needs_snapshot and not self._pending_services:
             self.since_ts_us = max(self.since_ts_us, next_cursor)
             return {
                 "tick": tick_idx,
@@ -803,13 +849,23 @@ class OnlineClosedLoopRunner:
                 "submissions": [],
             }
 
-        ctrl = self.sync_snapshot()
+        ctrl = self.sync_snapshot() if needs_snapshot else self.controller
+        assert ctrl is not None
         self.since_ts_us = max(self.since_ts_us, next_cursor)
         target_sids, newly_added, rx_degraded = self._select_target_services(
             ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
         )
         if check_rx:
             self._last_rx_check_at = time.monotonic()
+            self._pending_services.difference_update(self._pending_rx.keys() - set(target_sids))
+            self._pending_rx.clear()
+        self._pending_rx.update(rx_degraded)
+
+        target_sids = sorted(
+            (self._pending_services | set(target_sids)).intersection(ctrl.services),
+            key=lambda sid: service_priority_key(ctrl.services[sid], ctrl.priority_policy),
+        )
+        self._pending_services.clear()
 
         if not target_sids:
             return {
@@ -825,8 +881,10 @@ class OnlineClosedLoopRunner:
         work_orders: list[dict[str, Any]] = []
         decisions: dict[str, Any] = {}
         submissions: list[dict[str, Any]] = []
+        triggered_rx: set[str] = set()
         tool_call_count = illegal_attempts = illegal_mutations = 0
-        while pending:
+        order_limit = self.config.max_work_orders_per_tick
+        while pending and (order_limit is None or len(work_orders) < order_limit):
             chunk = [pending.popleft() for _ in range(min(len(pending), self.config.chunk_size))]
             chunk = [sid for sid in chunk if sid in ctrl.services]
             if not chunk:
@@ -836,16 +894,21 @@ class OnlineClosedLoopRunner:
                 ctrl,
                 work_order_id=wo_id,
                 time_sec=time_sec,
-                events=script_events,
+                events=self._work_order_events(script_events, ctrl, chunk),
                 target_service_ids=chunk,
                 newly_added_ids=newly_added,
             )
+            ctrl.rx_degraded_paths.clear()
             for item in work_order.affected_services:
                 sid = item["serviceId"]
-                if sid in rx_degraded:
+                path = ctrl.active_paths.get(sid)
+                rx_reasons = self._pending_rx.pop(sid, None)
+                if rx_reasons and item["currentPathValid"] and path and self._rx_windows.get(sid, (None, 0))[0] == path:
+                    ctrl.rx_degraded_paths[sid] = path
+                    triggered_rx.add(sid)
                     item["currentPathValid"] = False
                     item["impactRole"] = "RX_ACTUAL_DEGRADED"
-                    item["failureReasons"] = list(item["failureReasons"]) + rx_degraded[sid]
+                    item["failureReasons"] = list(item["failureReasons"]) + rx_reasons
 
             agent_report = self.resctl_agent.handle_work_order(work_order, ctrl)
             work_orders.append({
@@ -876,12 +939,14 @@ class OnlineClosedLoopRunner:
                 ctrl = self.sync_snapshot()
                 break
 
+        self._pending_services.update(pending)
         tick_record = {
             "tick": tick_idx,
             "eventsCount": len(raw_events),
             "eventIds": [e.get("eventId") for e in raw_events],
             "acted": True,
             "targetServiceIds": target_sids,
+            "rxTriggeredServiceIds": sorted(triggered_rx),
             "workOrders": work_orders,
             "backendStats": self._summarize_backend_stats(work_orders),
             "decisions": decisions,
@@ -913,6 +978,7 @@ class OnlineClosedLoopRunner:
             self.instance_id = str(start_receipt.get("instanceId") or "")
             if start_receipt.get("t0TsUs") is not None:
                 self.t0_ts_us = int(start_receipt["t0TsUs"])
+                self.since_ts_us = max(0, self.t0_ts_us - 1)
 
         trace_file: Path | None = None
         if self.config.out_dir is not None:
@@ -964,7 +1030,12 @@ class OnlineClosedLoopRunner:
             "acceptedSubmissions": accepted_count,
             "rejectedOrErrorSubmissions": rejected_count,
             "fallbackTriggerCount": fallback_count,
+            "totalIllegalAttempts": sum(t["illegalAttempts"] for t in self.tick_logs),
             "totalExecutedIllegalMutations": total_illegal_exec,
+            "capacityMode": self.config.capacity_mode,
+            "priorityPolicy": self.config.priority_policy,
+            "bandwidthHeadroom": self.config.bandwidth_headroom,
+            "rxTriggerCount": sum(len(t["rxTriggeredServiceIds"]) for t in self.tick_logs),
             "apiCallCount": self.client.api_call_count,
             "apiRetryCount": self.client.retry_count,
             "rateLimitHits": self.client.rate_limit_hits,

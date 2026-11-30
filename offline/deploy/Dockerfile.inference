@@ -1,0 +1,7 @@
+FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY runtime/ /opt/llama/
+ENV LD_LIBRARY_PATH=/opt/llama
+EXPOSE 18080
+ENTRYPOINT ["/opt/llama/llama-server"]

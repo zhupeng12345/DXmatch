@@ -426,10 +426,17 @@ def _build_parser() -> argparse.ArgumentParser:
     online_cmd.add_argument("--start-suite", default=None, help="可选：自动调用 /simulation/start 启动指定套件")
     online_cmd.add_argument("--start-scenario", default=None, help="可选：自动启动指定场景实例（如 sce01）")
     online_cmd.add_argument("--start-script", default=None, help="可选：自动启动指定脚本（如 script-01）")
+    online_cmd.add_argument("--instance-id", default=None, help="已通过界面启动的实例标识")
+    online_cmd.add_argument("--t0-ts-us", type=int, default=None, help="已启动实例的起始时间戳（微秒）")
+    online_cmd.add_argument("--ops-agent-url", default=None, help="独立部署的运维智能体 A2A 地址")
     online_cmd.add_argument("--poll-interval", type=float, default=1.0, help="事件轮询间隔秒数（官方要求 <=10s，默认 1.0）")
     online_cmd.add_argument("--max-ticks", type=int, default=30, help="最大轮询轮次（默认 30）")
     online_cmd.add_argument("--duration-sec", type=float, default=None, help="可选：最长运行秒数")
     online_cmd.add_argument("--chunk-size", type=int, choices=(1, 2), default=1, help="每张工单的业务数（默认 1）")
+    online_cmd.add_argument("--max-work-orders-per-tick", type=int, default=1, help="每轮轮询间最多派发的工单数")
+    online_cmd.add_argument("--bandwidth-headroom", type=float, default=0, help="带宽余量比例（如 0.03 表示 3%%）")
+    online_cmd.add_argument("--rx-confirmation-windows", type=int, default=2, help="RX 触发换路所需的连续超限窗数")
+    online_cmd.add_argument("--rx-reroute-cooldown", type=float, default=20, help="抑制 RX 主动换路的冷却秒数")
     online_cmd.add_argument(
         "--capacity-mode",
         choices=[CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL],
@@ -592,6 +599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "run-online":
+            from .remote_ops import RemoteOpsAgent
+
             out_dir = Path(args.out_dir) if args.out_dir else None
             if out_dir is not None and not out_dir.is_absolute():
                 out_dir = (project_root / out_dir).resolve()
@@ -624,6 +633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 client=client,
                 backend=primary_backend,
                 fallback_backend=fallback_backend,
+                ops_agent=RemoteOpsAgent(args.ops_agent_url) if args.ops_agent_url else None,
                 config=OnlineRunnerConfig(
                     capacity_mode=args.capacity_mode,
                     priority_policy=args.priority_policy,
@@ -634,6 +644,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     out_dir=out_dir,
                     chunk_size=args.chunk_size,
                     rx_check_interval_sec=args.rx_check_interval,
+                    instance_id=args.instance_id,
+                    t0_ts_us=args.t0_ts_us,
+                    bandwidth_headroom=args.bandwidth_headroom,
+                    rx_confirmation_windows=args.rx_confirmation_windows,
+                    rx_reroute_cooldown_sec=args.rx_reroute_cooldown,
+                    max_work_orders_per_tick=args.max_work_orders_per_tick,
                 ),
             )
             result = runner.run(

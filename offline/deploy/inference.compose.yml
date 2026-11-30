@@ -1,0 +1,9 @@
+services:
+  inference:
+    image: inference-${B03_TEAM_ID:?填写报名号}:latest
+    container_name: inference-${B03_TEAM_ID:?填写报名号}
+    ports:
+      - ${B03_MODEL_PORT:-18080}:18080
+    volumes:
+      - ./volumes/models:/models:ro
+    command: ["--model", "/models/qwen2.5-0.5b-b03-sft-v2-q4_k_m.gguf", "--alias", "qwen2.5-0.5b-b03-sft-v2", "--host", "0.0.0.0", "--port", "18080", "--ctx-size", "4096", "--parallel", "1", "--threads", "${B03_MODEL_THREADS:-8}", "--jinja"]

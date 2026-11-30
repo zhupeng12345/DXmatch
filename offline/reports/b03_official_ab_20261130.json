@@ -1,0 +1,487 @@
+{
+  "preFaultWindowSec": [
+    10,
+    180
+  ],
+  "postFaultWindowSec": [
+    180,
+    210
+  ],
+  "windowConvention": "left closed, right open; expected packets > 0; TSV test services only",
+  "runs": [
+    {
+      "arm": "p1-baseline-context",
+      "instance": {
+        "suiteId": "sce20261031-conf02",
+        "scenarioId": "sce01",
+        "scriptId": "script-01",
+        "instanceId": "20261130-170148",
+        "t0TsUs": 1796029406145713
+      },
+      "secondsSinceRunning": 240.82,
+      "runStopReason": "wall time limit",
+      "runnerExitCode": null,
+      "rxRows": 3177,
+      "rxPacketsReceived": 742879,
+      "rxTestPreFault": {
+        "serviceSecondSamples": 1621,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 504006,
+        "packetsExpected": 681108,
+        "qosSampleFraction": 0.15175817396668723,
+        "medianEffectiveBps": 2014949,
+        "medianDelayMsWithPackets": 428.298
+      },
+      "rxTestPostFault": {
+        "serviceSecondSamples": 297,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 98543,
+        "packetsExpected": 123796,
+        "qosSampleFraction": 0.15151515151515152,
+        "medianEffectiveBps": 2020455,
+        "medianDelayMsWithPackets": 429.833
+      },
+      "officialPathResults": {
+        "rejected": 1,
+        "accepted": 5
+      },
+      "officialAcceptedTestPaths": 1,
+      "officialScriptEvents": [
+        {
+          "eventId": "EVT001",
+          "eventType": "link_param_change",
+          "plannedTime": "17:06:26.145713",
+          "result": "success"
+        },
+        {
+          "eventId": "EVT002",
+          "eventType": "link_param_change",
+          "plannedTime": "17:06:59.145713",
+          "result": "success"
+        }
+      ],
+      "runnerSummary": null,
+      "traceTicks": 0,
+      "recordedTraceFallbacks": 0,
+      "officialEvaluation": {
+        "taskId": "91bfef08-acab-4455-ab46-452646408430",
+        "status": "partial",
+        "resultClass": "reference",
+        "total": "15.000000",
+        "publishable": false,
+        "publishReason": "完成契约未与仿真方确认（Q13），结果只能作为参考，不得标记正式成绩",
+        "metrics": [
+          {
+            "metricCode": "behavior",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "评测窗口内未统计到本队经 LiteLLM 网关的模型调用（0 条）；网关日志在本场评测窗口内没有任何记录；本项至少需要 3 条本队调用才可出分。"
+          },
+          {
+            "metricCode": "connectivity",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 575 处错误级数据质量问题，本项结果不可信，不出分：“链路 L99001 引用未知节点 EXT001”共 575 处（netsim/topology_stat.log）。本已聚合 575 个有效样本，因数据不可信未予计分。"
+          },
+          {
+            "metricCode": "generate",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 1 处错误级数据质量问题，本项结果不可信，不出分：“tsUs 1796029528976306 早于前一条 1796029528976358”共 1 处（llm-gateway/llm_gateway_call_stat.log）。"
+          },
+          {
+            "metricCode": "issue",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 2 处错误级数据质量问题，本项结果不可信，不出分：“tsUs 1796029528976306 早于前一条 1796029528976358”共 1 处（llm-gateway/llm_gateway_call_stat.log）；“设置记录 submitTsUs 1796029562979238 早于前一条 1796029562979415”共 1 处（netsim/path_event_stat.log）。"
+          },
+          {
+            "metricCode": "model",
+            "status": "valid",
+            "rawValue": "15.0",
+            "contribution": "15.000",
+            "reason": "参数量得分 5.0（[1B, 30B] 对数插值（≤1B→5 分，≥30B→0 分））；量化级别得分 5（Q4_K_M）；文件大小得分 5.0（[500MiB, 15GiB] 对数插值（≤500MiB→5 分，≥15GiB→0 分））"
+          },
+          {
+            "metricCode": "sense",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 1 处错误级数据质量问题，本项结果不可信，不出分：“tsUs 1796029528976306 早于前一条 1796029528976358”共 1 处（llm-gateway/llm_gateway_call_stat.log）。"
+          },
+          {
+            "metricCode": "service",
+            "status": "valid",
+            "rawValue": "0.2923172062647593304791399976",
+            "contribution": "0",
+            "reason": "这是真实测得值：测得 0.2923172062647593304791399976（29.2%），基准 0.4（40.0%），低于基准，样本 10 个，归一化公式 clamp 结果截断为 0，本项 0 分（非缺数据）。"
+          }
+        ]
+      }
+    },
+    {
+      "arm": "p2-control",
+      "instance": {
+        "suiteId": "sce20261031-conf02",
+        "scenarioId": "sce01",
+        "scriptId": "script-01",
+        "instanceId": "20261130-171142",
+        "t0TsUs": 1796029944159762
+      },
+      "secondsSinceRunning": 237.27,
+      "runStopReason": "wall time limit",
+      "runnerExitCode": null,
+      "rxRows": 2435,
+      "rxPacketsReceived": 705731,
+      "rxTestPreFault": {
+        "serviceSecondSamples": 1614,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 502654,
+        "packetsExpected": 680885,
+        "qosSampleFraction": 0.1294919454770756,
+        "medianEffectiveBps": 2011330.0,
+        "medianDelayMsWithPackets": 429.214
+      },
+      "rxTestPostFault": {
+        "serviceSecondSamples": 295,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 89636,
+        "packetsExpected": 124497,
+        "qosSampleFraction": 0.1016949152542373,
+        "medianEffectiveBps": 2000671,
+        "medianDelayMsWithPackets": 429.571
+      },
+      "officialPathResults": {
+        "accepted": 1
+      },
+      "officialAcceptedTestPaths": 0,
+      "officialScriptEvents": [
+        {
+          "eventId": "EVT001",
+          "eventType": "link_param_change",
+          "plannedTime": "17:15:24.159762",
+          "result": "success"
+        },
+        {
+          "eventId": "EVT002",
+          "eventType": "link_param_change",
+          "plannedTime": "17:15:57.159762",
+          "result": "success"
+        }
+      ],
+      "runnerSummary": null,
+      "traceTicks": 2,
+      "recordedTraceFallbacks": 0,
+      "officialEvaluation": {
+        "taskId": "11fd76c9-94de-4575-b96e-5b4d83033eff",
+        "status": "partial",
+        "resultClass": "reference",
+        "total": "15.000000",
+        "publishable": false,
+        "publishReason": "完成契约未与仿真方确认（Q13），结果只能作为参考，不得标记正式成绩",
+        "metrics": [
+          {
+            "metricCode": "behavior",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "评测窗口内未统计到本队经 LiteLLM 网关的模型调用（0 条）；网关日志在本场评测窗口内没有任何记录；本项至少需要 3 条本队调用才可出分。"
+          },
+          {
+            "metricCode": "connectivity",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 292 处错误级数据质量问题，本项结果不可信，不出分：“链路 L99001 引用未知节点 EXT001”共 292 处（netsim/topology_stat.log）。本已聚合 292 个有效样本，因数据不可信未予计分。"
+          },
+          {
+            "metricCode": "generate",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 262 条，其中 0 条计入本队、262 条被剔除（NOT_PATH_SUBMIT）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "issue",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "观测到本队路径下发指令 0 条，有效 0 条。"
+          },
+          {
+            "metricCode": "model",
+            "status": "valid",
+            "rawValue": "15.0",
+            "contribution": "15.000",
+            "reason": "参数量得分 5.0（[1B, 30B] 对数插值（≤1B→5 分，≥30B→0 分））；量化级别得分 5（Q4_K_M）；文件大小得分 5.0（[500MiB, 15GiB] 对数插值（≤500MiB→5 分，≥15GiB→0 分））"
+          },
+          {
+            "metricCode": "sense",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 262 条，其中 0 条计入本队、262 条被剔除（user/tokenId 与本队标识不一致）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "service",
+            "status": "valid",
+            "rawValue": "0.2758683205301358515600647209",
+            "contribution": "0",
+            "reason": "这是真实测得值：测得 0.2758683205301358515600647209（27.6%），基准 0.4（40.0%），低于基准，样本 10 个，归一化公式 clamp 结果截断为 0，本项 0 分（非缺数据）。"
+          }
+        ]
+      }
+    },
+    {
+      "arm": "p2-tuned-shared",
+      "instance": {
+        "suiteId": "sce20261031-conf02",
+        "scenarioId": "sce01",
+        "scriptId": "script-01",
+        "instanceId": "20261130-171651",
+        "t0TsUs": 1796030396800430
+      },
+      "secondsSinceRunning": 227.38,
+      "runStopReason": "runner exited",
+      "runnerExitCode": 0,
+      "rxRows": 2328,
+      "rxPacketsReceived": 733789,
+      "rxTestPreFault": {
+        "serviceSecondSamples": 1682,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 544720,
+        "packetsExpected": 684650,
+        "qosSampleFraction": 0.26634958382877527,
+        "medianEffectiveBps": 2028968.5,
+        "medianDelayMsWithPackets": 385.4665
+      },
+      "rxTestPostFault": {
+        "serviceSecondSamples": 300,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 98241,
+        "packetsExpected": 120414,
+        "qosSampleFraction": 0.24333333333333335,
+        "medianEffectiveBps": 2414984.0,
+        "medianDelayMsWithPackets": 411.0695
+      },
+      "officialPathResults": {
+        "accepted": 3
+      },
+      "officialAcceptedTestPaths": 2,
+      "officialScriptEvents": [
+        {
+          "eventId": "EVT001",
+          "eventType": "link_param_change",
+          "plannedTime": "17:22:56.800430",
+          "result": "success"
+        },
+        {
+          "eventId": "EVT002",
+          "eventType": "link_param_change",
+          "plannedTime": "17:23:29.800430",
+          "result": "success"
+        }
+      ],
+      "runnerSummary": {
+        "capacityMode": "undirected_shared",
+        "priorityPolicy": "test_first",
+        "bandwidthHeadroom": 0.03,
+        "totalSubmissions": 3,
+        "acceptedSubmissions": 3,
+        "fallbackTriggerCount": 0,
+        "totalIllegalAttempts": 0,
+        "totalExecutedIllegalMutations": 0,
+        "rxTriggerCount": 1
+      },
+      "traceTicks": 16,
+      "recordedTraceFallbacks": 0,
+      "officialEvaluation": {
+        "taskId": "7740a198-705b-4b1d-bec6-08439098282b",
+        "status": "partial",
+        "resultClass": "reference",
+        "total": "15.629061",
+        "publishable": false,
+        "publishReason": "完成契约未与仿真方确认（Q13），结果只能作为参考，不得标记正式成绩",
+        "metrics": [
+          {
+            "metricCode": "behavior",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "评测窗口内未统计到本队经 LiteLLM 网关的模型调用（0 条）；网关日志在本场评测窗口内没有任何记录；本项至少需要 3 条本队调用才可出分。"
+          },
+          {
+            "metricCode": "connectivity",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 428 处错误级数据质量问题，本项结果不可信，不出分：“链路 L99001 引用未知节点 EXT001”共 428 处（netsim/topology_stat.log）。本已聚合 428 个有效样本，因数据不可信未予计分。"
+          },
+          {
+            "metricCode": "generate",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 413 条，其中 0 条计入本队、413 条被剔除（NOT_PATH_SUBMIT）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "issue",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "观测到本队路径下发指令 0 条，有效 0 条。"
+          },
+          {
+            "metricCode": "model",
+            "status": "valid",
+            "rawValue": "15.0",
+            "contribution": "15.000",
+            "reason": "参数量得分 5.0（[1B, 30B] 对数插值（≤1B→5 分，≥30B→0 分））；量化级别得分 5（Q4_K_M）；文件大小得分 5.0（[500MiB, 15GiB] 对数插值（≤500MiB→5 分，≥15GiB→0 分））"
+          },
+          {
+            "metricCode": "sense",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 413 条，其中 0 条计入本队、413 条被剔除（user/tokenId 与本队标识不一致）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "service",
+            "status": "valid",
+            "rawValue": "0.4094359193557117144184018491",
+            "contribution": "0.62906129038078096122678994",
+            "reason": "QoS 五项 AND；qosMeet 以接收端为权威源，复算不一致只告警；活跃秒取 rx_stat 有记录的秒；qosMeetToleranceMs=0，delayExemptionMs=1；媒体质量只用文件级日志，流窗口记录不参与终评；缺媒体质量不拿 QoS 代替；场景值 = Σ(priority×S)/Σpriority，policy=candidate"
+          }
+        ]
+      }
+    },
+    {
+      "arm": "p2-tuned-directional",
+      "instance": {
+        "suiteId": "sce20261031-conf02",
+        "scenarioId": "sce01",
+        "scriptId": "script-01",
+        "instanceId": "20261130-172416",
+        "t0TsUs": 1796030666028180
+      },
+      "secondsSinceRunning": 223.25,
+      "runStopReason": "runner exited",
+      "runnerExitCode": 0,
+      "rxRows": 2287,
+      "rxPacketsReceived": 652719,
+      "rxTestPreFault": {
+        "serviceSecondSamples": 1613,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 493529,
+        "packetsExpected": 685016,
+        "qosSampleFraction": 0.14197148171109733,
+        "medianEffectiveBps": 2010660,
+        "medianDelayMsWithPackets": 428.505
+      },
+      "rxTestPostFault": {
+        "serviceSecondSamples": 293,
+        "servicesWithExpectedPackets": 10,
+        "packetsReceived": 86727,
+        "packetsExpected": 121022,
+        "qosSampleFraction": 0.11262798634812286,
+        "medianEffectiveBps": 1981109,
+        "medianDelayMsWithPackets": 647.412
+      },
+      "officialPathResults": {
+        "accepted": 7,
+        "rejected": 1
+      },
+      "officialAcceptedTestPaths": 7,
+      "officialScriptEvents": [
+        {
+          "eventId": "EVT001",
+          "eventType": "link_param_change",
+          "plannedTime": "17:27:26.028180",
+          "result": "success"
+        },
+        {
+          "eventId": "EVT002",
+          "eventType": "link_param_change",
+          "plannedTime": "17:27:59.028180",
+          "result": "success"
+        }
+      ],
+      "runnerSummary": {
+        "capacityMode": "directional",
+        "priorityPolicy": "test_first",
+        "bandwidthHeadroom": 0.03,
+        "totalSubmissions": 7,
+        "acceptedSubmissions": 7,
+        "fallbackTriggerCount": 0,
+        "totalIllegalAttempts": 0,
+        "totalExecutedIllegalMutations": 0,
+        "rxTriggerCount": 1
+      },
+      "traceTicks": 7,
+      "recordedTraceFallbacks": 0,
+      "officialEvaluation": {
+        "taskId": "65484b2b-e156-43a9-9855-d80302cf65e6",
+        "status": "partial",
+        "resultClass": "reference",
+        "total": "15.000000",
+        "publishable": false,
+        "publishReason": "完成契约未与仿真方确认（Q13），结果只能作为参考，不得标记正式成绩",
+        "metrics": [
+          {
+            "metricCode": "behavior",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "评测窗口内未统计到本队经 LiteLLM 网关的模型调用（0 条）；网关日志在本场评测窗口内没有任何记录；本项至少需要 3 条本队调用才可出分。"
+          },
+          {
+            "metricCode": "connectivity",
+            "status": "invalid",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "输入日志存在 248 处错误级数据质量问题，本项结果不可信，不出分：“链路 L99001 引用未知节点 EXT001”共 248 处（netsim/topology_stat.log）。本已聚合 248 个有效样本，因数据不可信未予计分。"
+          },
+          {
+            "metricCode": "generate",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 331 条，其中 0 条计入本队、331 条被剔除（NOT_PATH_SUBMIT）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "issue",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "观测到本队路径下发指令 0 条，有效 0 条。"
+          },
+          {
+            "metricCode": "model",
+            "status": "valid",
+            "rawValue": "15.0",
+            "contribution": "15.000",
+            "reason": "参数量得分 5.0（[1B, 30B] 对数插值（≤1B→5 分，≥30B→0 分））；量化级别得分 5（Q4_K_M）；文件大小得分 5.0（[500MiB, 15GiB] 对数插值（≤500MiB→5 分，≥15GiB→0 分））"
+          },
+          {
+            "metricCode": "sense",
+            "status": "insufficient",
+            "rawValue": null,
+            "contribution": "0",
+            "reason": "场景共 2 个事件，本队感知到 0 个；网关调用共 331 条，其中 0 条计入本队、331 条被剔除（user/tokenId 与本队标识不一致）；参与计算的 2 个事件全部标记为未感知（2 个）。"
+          },
+          {
+            "metricCode": "service",
+            "status": "valid",
+            "rawValue": "0.2968146265006324946264500702",
+            "contribution": "0",
+            "reason": "这是真实测得值：测得 0.2968146265006324946264500702（29.7%），基准 0.4（40.0%），低于基准，样本 10 个，归一化公式 clamp 结果截断为 0，本项 0 分（非缺数据）。"
+          }
+        ]
+      }
+    }
+  ]
+}

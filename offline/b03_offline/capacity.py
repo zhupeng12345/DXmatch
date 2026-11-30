@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Callable, Sequence
 
 from .data_loader import Service
@@ -56,14 +57,23 @@ def path_directed_hops(
 class CapacityLedger:
     """多业务共享链路带宽预留账本。"""
 
-    def __init__(self, capacity_mode: str = CAPACITY_MODE_UNDIRECTED) -> None:
+    def __init__(self, capacity_mode: str = CAPACITY_MODE_UNDIRECTED, *, bandwidth_headroom: float = 0) -> None:
         if capacity_mode not in VALID_CAPACITY_MODES:
             raise ValueError(f"不支持的容量口径: {capacity_mode!r}，可选 {sorted(VALID_CAPACITY_MODES)}")
+        if not 0 <= bandwidth_headroom <= 1:
+            raise ValueError("带宽余量必须在 [0, 1] 内")
         self.capacity_mode = capacity_mode
+        self.bandwidth_headroom = bandwidth_headroom
+        multiplier = 1 + Fraction(str(bandwidth_headroom))
+        self._capacity_numerator = multiplier.denominator
+        self._capacity_denominator = multiplier.numerator
         # slot_key -> {service_id: reserved_bps}
         self._slot_reservations: dict[SlotKey, dict[str, int]] = {}
         # service_id -> (slot_keys, reserved_bps)
         self._service_slots: dict[str, tuple[tuple[SlotKey, ...], int]] = {}
+
+    def _capacity_budget(self, raw_capacity_bps: int) -> int:
+        return raw_capacity_bps * self._capacity_numerator // self._capacity_denominator
 
     def reserved_on_slot(self, slot: SlotKey, *, exclude_service_id: str | None = None) -> int:
         bucket = self._slot_reservations.get(slot)
@@ -85,7 +95,7 @@ class CapacityLedger:
         link = graph.links[link_id]
         slot = make_slot_key(link_id, from_node, to_node, self.capacity_mode)
         used = self.reserved_on_slot(slot, exclude_service_id=exclude_service_id)
-        return link.params.bandwidth_bps - used
+        return self._capacity_budget(link.params.bandwidth_bps) - used
 
     def make_available_bw_fn(
         self,
@@ -132,7 +142,7 @@ class CapacityLedger:
                     {
                         "linkId": lid,
                         "direction": f"{u}->{v}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
-                        "linkCapacityBps": graph.links[lid].params.bandwidth_bps,
+                        "linkCapacityBps": self._capacity_budget(graph.links[lid].params.bandwidth_bps),
                         "availableBps": avail,
                         "requiredBps": needed,
                     }
@@ -151,7 +161,13 @@ class CapacityLedger:
         if shortfalls:
             return False, shortfalls
 
-        # 通过校验后再释放旧预留并写入新预留
+        self.reserve_observed_path(service, link_ids, node_ids)
+        return True, []
+
+    def reserve_observed_path(
+        self, service: Service, link_ids: Sequence[str], node_ids: Sequence[str]
+    ) -> None:
+        """登记仿真器已生效的路径，包括超出容量预算的预留。"""
         self.release(service.service_id)
         hops = path_directed_hops(link_ids, node_ids)
         slots: list[SlotKey] = []
@@ -162,7 +178,6 @@ class CapacityLedger:
                 slots.append(slot)
                 self._slot_reservations.setdefault(slot, {})[service.service_id] = bw
         self._service_slots[service.service_id] = (tuple(slots), bw)
-        return True, []
 
     def release(self, service_id: str) -> None:
         entry = self._service_slots.pop(service_id, None)
@@ -186,7 +201,7 @@ class CapacityLedger:
                 continue
             bucket = self._slot_reservations[slot]
             used = sum(bucket.values())
-            cap = link.params.bandwidth_bps
+            cap = self._capacity_budget(link.params.bandwidth_bps)
             if used > cap:
                 overloaded.append(
                     {
@@ -257,7 +272,7 @@ class CapacityLedger:
         oversubscribed_count = 0
         for slot in sorted(self._slot_reservations.keys()):
             lid, u, v = slot
-            cap = graph.links[lid].params.bandwidth_bps
+            cap = self._capacity_budget(graph.links[lid].params.bandwidth_bps)
             used = sum(self._slot_reservations[slot].values())
             util = used / cap if cap > 0 else 0.0
             if util > max_util:
@@ -309,7 +324,7 @@ class CapacityLedger:
         oversubscribed: list[dict[str, Any]] = []
         for slot, bucket in sorted(recomputed.items()):
             lid, u, v = slot
-            cap = graph.links[lid].params.bandwidth_bps
+            cap = self._capacity_budget(graph.links[lid].params.bandwidth_bps)
             used = sum(bucket.values())
             if used > cap:
                 oversubscribed.append(
@@ -355,6 +370,7 @@ class CapacityController:
         max_candidates: int = 3,
         max_expansions: int = 5000,
         max_hops: int = 16,
+        bandwidth_headroom: float = 0,
     ) -> None:
         self.graph = graph
         self.services = dict(services)
@@ -365,9 +381,10 @@ class CapacityController:
         self.max_expansions = max_expansions
         self.max_hops = max_hops
 
-        self.ledger = CapacityLedger(capacity_mode=capacity_mode)
+        self.ledger = CapacityLedger(capacity_mode=capacity_mode, bandwidth_headroom=bandwidth_headroom)
         self.active_paths: dict[str, tuple[str, ...] | None] = {sid: None for sid in self.services}
         self.active_nodes: dict[str, tuple[str, ...]] = {sid: () for sid in self.services}
+        self.rx_degraded_paths: dict[str, tuple[str, ...]] = {}
         self.state_version: int = 1
         self._candidate_seq: int = 0
         self._candidates: dict[str, StoredCandidate] = {}
@@ -390,6 +407,7 @@ class CapacityController:
         )
 
         avail_fn = self.ledger.make_available_bw_fn(self.graph, exclude_service_id=service_id)
+        degraded_path = self.rx_degraded_paths.get(service_id)
         search_res: SearchResult = search_feasible_paths(
             self.graph,
             svc,
@@ -398,6 +416,7 @@ class CapacityController:
             max_hops=self.max_hops,
             transit_node_types=self.transit_node_types,
             available_bw_fn=avail_fn,
+            exclude_link_sequences={degraded_path} if degraded_path else None,
         )
 
         issued: list[dict[str, Any]] = []

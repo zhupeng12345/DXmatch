@@ -33,6 +33,7 @@ from b03_offline.online_adapter import (
     SimulatorAPIError,
 )
 from b03_offline.qos import evaluate_path
+from b03_offline.remote_ops import OpsRequestHandler, RemoteOpsAgent
 
 
 class _MockOfficialSimulatorState:
@@ -470,7 +471,10 @@ class TestM4OnlineAdapter(unittest.TestCase):
         state.actual_metrics = {}
         client = self._mock_client(state)
         runner = OnlineClosedLoopRunner(
-            client, RuleDecisionBackend(), config=OnlineRunnerConfig(enable_rx_trigger=True, rx_check_interval_sec=10),
+            client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                enable_rx_trigger=True, rx_check_interval_sec=10,
+                rx_confirmation_windows=1, rx_reroute_cooldown_sec=0,
+            ),
         )
         with (
             patch.object(client, "get_service_detail", wraps=client.get_service_detail) as get_detail,
@@ -492,6 +496,75 @@ class TestM4OnlineAdapter(unittest.TestCase):
             record = runner.run_once(tick_idx=4)
             self.assertEqual(get_detail.call_count, 3)
             self.assertEqual(record["targetServiceIds"], [state.svc.service_id])
+
+    def test_work_order_contains_only_recent_relevant_events(self) -> None:
+        client = self._multi_service_client()
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        ctrl = runner.sync_snapshot()
+        events = runner._convert_online_events([
+            {"eventId": f"E{index}", "type": "service_state_changed", "payload": {
+                "serviceId": "TSV0001" if index % 2 else "TSV0002", "extra": "x" * 1000,
+            }} for index in range(100)
+        ])
+
+        selected = runner._work_order_events(events, ctrl, ["TSV0001"])
+
+        self.assertEqual([event.attrs["eventId"] for event in selected], ["E93", "E95", "E97", "E99"])
+        self.assertTrue(all("extra" not in event.attrs for event in selected))
+
+    def test_remote_ops_returns_same_work_order_as_local_ops(self) -> None:
+        client = self._multi_service_client()
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(bandwidth_headroom=0.03))
+        ctrl = runner.sync_snapshot()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OpsRequestHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        remote = RemoteOpsAgent(f"http://127.0.0.1:{server.server_port}")
+        order = dict(work_order_id="trial", time_sec=180, events=[], target_service_ids=["TSV0002"])
+        self.assertEqual(remote.diagnose(ctrl, **order).to_dict(), runner.ops_agent.diagnose(ctrl, **order).to_dict())
+
+    def test_rx_confirmation_and_cooldown_preserve_an_active_path(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(enable_rx_trigger=True))
+        ctrl = runner.sync_snapshot()
+        sid = state.svc.service_id
+        stable_path = ctrl.active_paths[sid]
+        runner.service_actuals[sid] = {"effBwBps": 0, "packetsExpected": 0}
+        self.assertEqual(runner._sample_rx(ctrl, [sid]), {})
+        runner.service_actuals[sid]["packetsExpected"] = 5
+        self.assertEqual(runner._sample_rx(ctrl, [sid]), {})
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=100):
+            runner._last_reroute_at[sid] = 90
+            self.assertEqual(runner._sample_rx(ctrl, [sid]), {})
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=110):
+            self.assertIn(sid, runner._sample_rx(ctrl, [sid]))
+        ctrl.rx_degraded_paths[sid] = stable_path
+        candidates = ctrl.find_paths(sid)["candidates"]
+        self.assertTrue(candidates)
+        self.assertTrue(all(tuple(c["linkIds"]) != stable_path for c in candidates))
+        self.assertEqual(ctrl.active_paths[sid], stable_path)
+
+    def test_online_headroom_rebalances_without_releasing_existing_paths(self) -> None:
+        client = self._multi_service_client()
+        client.get_links.return_value[0]["params"]["bandwidthBps"] = 6
+        for service in client.get_services.return_value:
+            service["path"] = {"segments": [{"type": "link", "id": "L1"}]}
+        client.get_services.return_value[0]["category"] = "background"
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            bandwidth_headroom=0.03, priority_policy="test_first",
+        ))
+
+        ctrl = runner.sync_snapshot()
+        targets, _, _ = runner._select_target_services(ctrl, [], is_initial_tick=True, check_rx=False)
+
+        self.assertEqual(targets, ["TSV0001"])
+        self.assertEqual(set(ctrl.active_paths.values()), {("L1",)})
+        slot, = ctrl.ledger.find_overloaded_slots(ctrl.graph)
+        self.assertEqual((slot["capacityBps"], slot["usedBps"]), (5, 6))
+        self.assertTrue(ctrl.ledger.independent_verify(ctrl.graph, ctrl.services, ctrl.active_paths, ctrl.active_nodes)["ledgerMatchesActivePaths"])
 
     def test_client_headers_auth_rate_limit_retry_and_idempotency(self) -> None:
         """核验鉴权失败 1002、频控 1005 退避重试附带 X-Retry-Of 与路径下发 requestId 幂等。"""

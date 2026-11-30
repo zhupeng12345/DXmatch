@@ -1,0 +1,32 @@
+services:
+  ops-agent:
+    image: ops-agent-${B03_TEAM_ID:?填写报名号}:latest
+    container_name: ops-agent-${B03_TEAM_ID:?填写报名号}
+    command: [python, -m, b03_offline.remote_ops]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  resctl-agent:
+    image: resctl-agent-${B03_TEAM_ID:?填写报名号}:latest
+    container_name: resctl-agent-${B03_TEAM_ID:?填写报名号}
+    command: [python, run_agent.py]
+    depends_on:
+      ops-agent:
+        condition: service_healthy
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      B03_UI_URL: ${B03_UI_URL:?填写仿真界面地址}
+      B03_SIM_URL: ${B03_SIM_URL:?填写仿真接口地址}
+      B03_OPEN_TOKEN: ${B03_OPEN_TOKEN:?填写仿真公开接口令牌}
+      B03_LLM_URL: ${B03_LLM_URL:?填写评估网关地址}
+      B03_LLM_KEY: ${B03_LLM_KEY:?填写评估网关令牌}
+      B03_LLM_MODEL: ${B03_LLM_MODEL:?填写模型名}
+      B03_CAPACITY_MODE: ${B03_CAPACITY_MODE:-undirected_shared}
+      B03_PRIORITY_POLICY: ${B03_PRIORITY_POLICY:-priority_only}
+      B03_HEADROOM: ${B03_HEADROOM:-0}
+      B03_RX_TRIGGER: ${B03_RX_TRIGGER:-0}
+    volumes:
+      - ./volumes/output:/app/output
