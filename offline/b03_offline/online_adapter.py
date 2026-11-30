@@ -3,7 +3,7 @@
 严格对齐 `data/仿真环境-参赛包/doc/仿真软件接口.md`：
 1. 统一包络：`{"code": 0, "msg": "ok", "data": {...}, "time": "...", "tsUs": ...}`；
 2. 鉴权与身份：请求头 `X-Open-Token`、`X-Agent-Id`（OpsAgent 与 ResCtlAgent 清晰分离）；
-3. 频控与超时重试：默认 6 秒超时；遇错误码 `1005`（频控）/`2000` 或瞬时超时自动退避重试，
+3. 频控与超时重试：默认 6 秒超时；遇路径冷却 `1004`、频控 `1005`、`2000` 或瞬时超时自动退避重试，
    并携带 `X-Retry-Of` 请求头，不计入冗余调用；
 4. 幂等提交：`POST /api/open/v1/services/{serviceId}/path` 与 `POST /api/open/v1/simulation/start`
    使用 `{agentId}-{YYYYMMddHHmmss}-{seq:03d}` 构造 <=64 字符 `requestId`，采用纯链路段序列
@@ -20,7 +20,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -40,6 +41,9 @@ from .capacity import (
 from .data_loader import Link, LinkParams, Node, Position, QoSRequirement, ScriptEvent, Service
 from .graph import NetworkGraph
 from .qos import evaluate_path
+
+
+PATH_COOLDOWN_SEC = 1.05
 
 
 class SimulatorAPIError(RuntimeError):
@@ -143,6 +147,8 @@ class OfficialSimulatorClient:
             req = urllib.request.Request(url, data=raw_body, headers=headers, method=method.upper())
             t0 = time.perf_counter()
             self.api_call_count += 1
+            http_error: urllib.error.HTTPError | None = None
+            err_text = ""
             try:
                 host = urllib.parse.urlparse(url).hostname or ""
                 is_private = (
@@ -160,63 +166,16 @@ class OfficialSimulatorClient:
                 with ctx_resp as resp:
                     status_code = getattr(resp, "status", 200)
                     payload = json.loads(resp.read().decode("utf-8"))
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                code = int(payload.get("code", -1))
-                self.call_log.append(
-                    {
-                        "method": method.upper(),
-                        "path": path,
-                        "agentId": aid,
-                        "attempt": attempt + 1,
-                        "retryOf": headers.get("X-Retry-Of"),
-                        "httpStatus": status_code,
-                        "code": code,
-                        "latencyMs": latency_ms,
-                    }
-                )
-                if code == 0:
-                    return payload
-                if code == 1005:
-                    self.rate_limit_hits += 1
-                last_exc = SimulatorAPIError(
-                    f"仿真接口 {method} {path} 返回错误码 {code}: {payload.get('msg')}",
-                    code=code,
-                    http_status=status_code,
-                    endpoint=path,
-                    data=payload.get("data"),
-                )
-                # 1005 触发频控 / 2000 内部瞬时错误 -> 退避重试并附 X-Retry-Of
-                if code in {1005, 2000} and attempt < self.max_retries:
-                    time.sleep(self.retry_backoff_sec * (2**attempt))
-                    continue
-                raise last_exc
             except urllib.error.HTTPError as exc:
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                err_text = exc.read().decode("utf-8", errors="replace")[:400]
-                self.call_log.append(
-                    {
-                        "method": method.upper(),
-                        "path": path,
-                        "agentId": aid,
-                        "attempt": attempt + 1,
-                        "retryOf": headers.get("X-Retry-Of"),
-                        "httpStatus": exc.code,
-                        "code": None,
-                        "latencyMs": latency_ms,
-                        "error": err_text,
-                    }
-                )
-                last_exc = SimulatorAPIError(
-                    f"仿真接口 HTTP {exc.code} ({method} {path}): {err_text}",
-                    http_status=exc.code,
-                    endpoint=path,
-                )
-                if exc.code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
-                    if exc.code == 429:
-                        self.rate_limit_hits += 1
-                    time.sleep(self.retry_backoff_sec * (2**attempt))
-                    continue
-                raise last_exc from exc
+                http_error = exc
+                status_code = exc.code
+                with exc:
+                    response_text = exc.read().decode("utf-8", errors="replace")
+                err_text = response_text[:400]
+                try:
+                    payload = json.loads(response_text)
+                except json.JSONDecodeError:
+                    payload = {}
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 self.call_log.append(
@@ -240,6 +199,48 @@ class OfficialSimulatorClient:
                     time.sleep(self.retry_backoff_sec * (2**attempt))
                     continue
                 raise last_exc from exc
+
+            if not isinstance(payload, dict):
+                payload = {}
+            try:
+                code = int(payload["code"])
+            except (KeyError, TypeError, ValueError):
+                code = None if http_error is not None else -1
+            call = {
+                "method": method.upper(),
+                "path": path,
+                "agentId": aid,
+                "attempt": attempt + 1,
+                "retryOf": headers.get("X-Retry-Of"),
+                "httpStatus": status_code,
+                "code": code,
+                "latencyMs": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+            if http_error is not None:
+                call["error"] = err_text
+            self.call_log.append(call)
+            if http_error is None and code == 0:
+                return payload
+
+            if code == 1005 or status_code == 429:
+                self.rate_limit_hits += 1
+            message = str(payload.get("msg") or err_text)
+            last_exc = SimulatorAPIError(
+                f"仿真接口 {method} {path} 返回 HTTP {status_code} / code={code}: {message}",
+                code=code,
+                http_status=status_code,
+                endpoint=path,
+                data=payload.get("data"),
+            )
+            if attempt < self.max_retries:
+                # 1004 也用于链路不连通或 QoS 不满足，只有冷却冲突需要等待重试。
+                if code == 1004 and ("操作过于频繁" in message or "cooldown" in message.lower()):
+                    time.sleep(PATH_COOLDOWN_SEC)
+                    continue
+                if code in {1005, 2000} or status_code in {429, 500, 502, 503, 504}:
+                    time.sleep(self.retry_backoff_sec * (2**attempt))
+                    continue
+            raise last_exc from http_error
 
         assert last_exc is not None
         raise last_exc
@@ -483,6 +484,14 @@ class OnlineRunnerConfig:
     rx_bw_margin_ratio: float = 0.90
     stop_when_no_active_services: bool = False
     out_dir: Path | None = None
+    chunk_size: int = 1
+    rx_check_interval_sec: float = 10.0
+
+    def __post_init__(self) -> None:
+        if self.chunk_size not in (1, 2):
+            raise ValueError("chunk_size 必须为 1 或 2")
+        if not self.rx_check_interval_sec > 0:
+            raise ValueError("rx_check_interval_sec 必须大于 0")
 
 
 class OnlineClosedLoopRunner:
@@ -514,6 +523,8 @@ class OnlineClosedLoopRunner:
         self.tick_logs: list[dict[str, Any]] = []
         self.submission_logs: list[dict[str, Any]] = []
         self._event_seq = 0
+        self._last_rx_check_at: float | None = None
+        self._last_path_submission_at: dict[tuple[str, ...], float] = {}
 
     def sync_snapshot(self) -> CapacityController:
         """从官方仿真平台拉取最新全量拓扑、链路参数与活跃业务状态，重建内存 CapacityController。"""
@@ -532,20 +543,31 @@ class OnlineClosedLoopRunner:
 
         services_map: dict[str, Service] = {}
         initial_paths: dict[str, tuple[str, ...]] = {}
-        self.service_status.clear()
-        self.service_actuals.clear()
+        service_status: dict[str, str] = {}
+        service_actuals: dict[str, dict[str, Any]] = {}
 
         for s_item in services_raw:
             sid = str(s_item["serviceId"])
             status = str(s_item.get("status") or "running")
-            self.service_status[sid] = status
+            service_status[sid] = status
             if status in {"stopped", "finished"}:
                 continue
-            detail = self.client.get_service_detail(sid, agent_id=self.ops_agent.agent_id)
+            try:
+                detail = self.client.get_service_detail(sid, agent_id=self.ops_agent.agent_id)
+            except SimulatorAPIError as exc:
+                if exc.code == 1003 or exc.http_status == 404:
+                    # 短生命周期业务可能在列表和详情请求之间结束。
+                    service_status[sid] = "finished"
+                    continue
+                raise
+            status = str(detail.get("status") or status)
+            service_status[sid] = status
+            if status in {"stopped", "finished"}:
+                continue
             svc = _parse_online_service(detail)
             services_map[sid] = svc
             if isinstance(detail.get("actual"), dict):
-                self.service_actuals[sid] = dict(detail["actual"])
+                service_actuals[sid] = dict(detail["actual"])
             path_links = _extract_link_ids_from_path(detail.get("path"))
             if path_links:
                 initial_paths[sid] = path_links
@@ -578,6 +600,8 @@ class OnlineClosedLoopRunner:
                 ctrl.active_paths[sid] = links_tuple
                 ctrl.active_nodes[sid] = ev.node_ids
 
+        self.service_status = service_status
+        self.service_actuals = service_actuals
         self.controller = ctrl
         return ctrl
 
@@ -611,6 +635,7 @@ class OnlineClosedLoopRunner:
         raw_events: Sequence[dict[str, Any]],
         *,
         is_initial_tick: bool,
+        check_rx: bool,
     ) -> tuple[list[str], set[str], dict[str, list[str]]]:
         managed_cats = set(self.config.manage_categories)
         managed_sids = [
@@ -683,7 +708,7 @@ class OnlineClosedLoopRunner:
                     continue
 
             # 4) 可选：基于在线接收端 actual (rx) 实测指标劣化触发主动重路由
-            if self.config.enable_rx_trigger:
+            if check_rx:
                 rx_viols = check_actual_rx_violations(
                     svc,
                     self.service_actuals.get(sid),
@@ -699,6 +724,60 @@ class OnlineClosedLoopRunner:
         )
         return ordered, newly_added, rx_degraded
 
+    def _submit_path(
+        self, tick_idx: int, service: Service, link_ids: tuple[str, ...]
+    ) -> dict[str, Any]:
+        last_submission = self._last_path_submission_at.get(link_ids)
+        if last_submission is not None:
+            remaining = PATH_COOLDOWN_SEC - (time.monotonic() - last_submission)
+            if remaining > 0:
+                time.sleep(remaining)
+
+        aid = self.resctl_agent.agent_id
+        req_id = self.client.next_request_id(aid)
+        entry = {
+            "tick": tick_idx,
+            "serviceId": service.service_id,
+            "requestId": req_id,
+            "linkIds": list(link_ids),
+        }
+        try:
+            receipt = self.client.set_service_path(
+                service_id=service.service_id,
+                src_node_id=service.src_node_id,
+                dst_node_id=service.dst_node_id,
+                link_ids=link_ids,
+                request_id=req_id,
+                agent_id=aid,
+            )
+            for key in ("result", "pathId", "effectiveTime", "effectiveTsUs", "reason"):
+                entry[key] = receipt.get(key)
+        except SimulatorAPIError as exc:
+            entry.update(result="error", errorCode=exc.code, reason=str(exc))
+        finally:
+            self._last_path_submission_at[link_ids] = time.monotonic()
+        self.submission_logs.append(entry)
+        return entry
+
+    @staticmethod
+    def _summarize_backend_stats(work_orders: list[dict[str, Any]]) -> dict[str, Any]:
+        stats_list = [order["backendStats"] for order in work_orders]
+        combined = dict(stats_list[0])
+        if len(stats_list) == 1:
+            return combined
+        for key in ("llmCalls", "promptTokens", "completionTokens", "totalTokens"):
+            combined[key] = sum(stats.get(key, 0) for stats in stats_list)
+        combined["elapsedMs"] = round(sum(stats.get("elapsedMs", 0.0) for stats in stats_list), 3)
+        if "fallbackTriggered" in combined:
+            combined["fallbackTriggered"] = any(stats.get("fallbackTriggered") for stats in stats_list)
+            combined["fallbackServiceIds"] = [
+                sid for stats in stats_list for sid in stats.get("fallbackServiceIds", [])
+            ]
+        for key in ("error", "fallbackReason"):
+            if key in combined:
+                combined[key] = " | ".join(stats[key] for stats in stats_list if stats.get(key)) or None
+        return combined
+
     def run_once(self, *, tick_idx: int, is_initial_tick: bool = False) -> dict[str, Any]:
         """执行单轮「事件轮询 → 快照同步 → 双智能体决策 → 路径下发」。"""
         poll_resp = self.client.poll_events(
@@ -707,11 +786,16 @@ class OnlineClosedLoopRunner:
             agent_id=self.ops_agent.agent_id,
         )
         raw_events = list(poll_resp.get("events") or [])
-        next_cursor = poll_resp.get("nextSinceTsUs")
-        if next_cursor is not None and int(next_cursor) > self.since_ts_us:
-            self.since_ts_us = int(next_cursor)
+        next_cursor = int(poll_resp.get("nextSinceTsUs") or self.since_ts_us)
+        is_initial_tick = is_initial_tick or self.controller is None
+        check_rx = self.config.enable_rx_trigger and (
+            is_initial_tick
+            or self._last_rx_check_at is None
+            or time.monotonic() - self._last_rx_check_at >= self.config.rx_check_interval_sec
+        )
 
-        if not raw_events and not is_initial_tick and not self.config.enable_rx_trigger:
+        if not raw_events and not is_initial_tick and not check_rx:
+            self.since_ts_us = max(self.since_ts_us, next_cursor)
             return {
                 "tick": tick_idx,
                 "eventsCount": 0,
@@ -720,9 +804,12 @@ class OnlineClosedLoopRunner:
             }
 
         ctrl = self.sync_snapshot()
+        self.since_ts_us = max(self.since_ts_us, next_cursor)
         target_sids, newly_added, rx_degraded = self._select_target_services(
-            ctrl, raw_events, is_initial_tick=is_initial_tick
+            ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
         )
+        if check_rx:
+            self._last_rx_check_at = time.monotonic()
 
         if not target_sids:
             return {
@@ -734,17 +821,25 @@ class OnlineClosedLoopRunner:
 
         script_events = self._convert_online_events(raw_events)
         time_sec = script_events[-1].time if script_events else 0
-        wo_id = f"online-tick-{tick_idx:04d}"
-        work_order = self.ops_agent.diagnose(
-            ctrl,
-            work_order_id=wo_id,
-            time_sec=time_sec,
-            events=script_events,
-            target_service_ids=target_sids,
-            newly_added_ids=newly_added,
-        )
-        # 若开启了 rx 实测触发，把实测超限信息附在工单对应业务上供模型参考
-        if rx_degraded:
+        pending = deque(target_sids)
+        work_orders: list[dict[str, Any]] = []
+        decisions: dict[str, Any] = {}
+        submissions: list[dict[str, Any]] = []
+        tool_call_count = illegal_attempts = illegal_mutations = 0
+        while pending:
+            chunk = [pending.popleft() for _ in range(min(len(pending), self.config.chunk_size))]
+            chunk = [sid for sid in chunk if sid in ctrl.services]
+            if not chunk:
+                continue
+            wo_id = f"online-tick-{tick_idx:04d}-{len(work_orders) + 1:03d}"
+            work_order = self.ops_agent.diagnose(
+                ctrl,
+                work_order_id=wo_id,
+                time_sec=time_sec,
+                events=script_events,
+                target_service_ids=chunk,
+                newly_added_ids=newly_added,
+            )
             for item in work_order.affected_services:
                 sid = item["serviceId"]
                 if sid in rx_degraded:
@@ -752,47 +847,34 @@ class OnlineClosedLoopRunner:
                     item["impactRole"] = "RX_ACTUAL_DEGRADED"
                     item["failureReasons"] = list(item["failureReasons"]) + rx_degraded[sid]
 
-        agent_report = self.resctl_agent.handle_work_order(work_order, ctrl)
-        submissions: list[dict[str, Any]] = []
-
-        for sid, dec in agent_report["decisions"].items():
-            if dec.get("action") != "APPLY_PATH":
-                continue
-            svc = ctrl.services[sid]
-            link_ids = dec.get("linkIds") or []
-            req_id = self.client.next_request_id(self.resctl_agent.agent_id)
-            try:
-                receipt = self.client.set_service_path(
-                    service_id=sid,
-                    src_node_id=svc.src_node_id,
-                    dst_node_id=svc.dst_node_id,
-                    link_ids=link_ids,
-                    request_id=req_id,
-                    agent_id=self.resctl_agent.agent_id,
-                )
-                sub_entry = {
-                    "tick": tick_idx,
-                    "serviceId": sid,
-                    "requestId": req_id,
-                    "linkIds": list(link_ids),
-                    "result": receipt.get("result"),
-                    "pathId": receipt.get("pathId"),
-                    "effectiveTime": receipt.get("effectiveTime"),
-                    "effectiveTsUs": receipt.get("effectiveTsUs"),
-                    "reason": receipt.get("reason"),
-                }
-            except SimulatorAPIError as exc:
-                sub_entry = {
-                    "tick": tick_idx,
-                    "serviceId": sid,
-                    "requestId": req_id,
-                    "linkIds": list(link_ids),
-                    "result": "error",
-                    "errorCode": exc.code,
-                    "reason": str(exc),
-                }
-            submissions.append(sub_entry)
-            self.submission_logs.append(sub_entry)
+            agent_report = self.resctl_agent.handle_work_order(work_order, ctrl)
+            work_orders.append({
+                "workOrderId": wo_id,
+                "serviceIds": chunk,
+                "backendStats": agent_report["backendStats"],
+            })
+            tool_call_count += agent_report["toolCallCount"]
+            illegal_attempts += agent_report["illegalAttempts"]
+            illegal_mutations += agent_report["executedIllegalMutations"]
+            chunk_decisions = agent_report["decisions"]
+            decisions.update(chunk_decisions)
+            pending_paths = [
+                (sid, tuple(dec["linkIds"]))
+                for sid, dec in chunk_decisions.items()
+                if dec["action"] == "APPLY_PATH"
+            ]
+            for idx, (sid, link_ids) in enumerate(pending_paths):
+                submission = self._submit_path(tick_idx, ctrl.services[sid], link_ids)
+                submissions.append(submission)
+                if submission["result"] == "accepted":
+                    continue
+                # 本批剩余路径可能依赖被拒变更释放的带宽，重新同步后再决策。
+                unsubmitted = [remaining_sid for remaining_sid, _ in pending_paths[idx + 1 :]]
+                pending.extendleft(reversed(unsubmitted))
+                for remaining_sid in unsubmitted:
+                    del decisions[remaining_sid]
+                ctrl = self.sync_snapshot()
+                break
 
         tick_record = {
             "tick": tick_idx,
@@ -800,11 +882,12 @@ class OnlineClosedLoopRunner:
             "eventIds": [e.get("eventId") for e in raw_events],
             "acted": True,
             "targetServiceIds": target_sids,
-            "backendStats": agent_report["backendStats"],
-            "decisions": agent_report["decisions"],
-            "toolCallCount": agent_report["toolCallCount"],
-            "illegalAttempts": agent_report["illegalAttempts"],
-            "executedIllegalMutations": agent_report["executedIllegalMutations"],
+            "workOrders": work_orders,
+            "backendStats": self._summarize_backend_stats(work_orders),
+            "decisions": decisions,
+            "toolCallCount": tool_call_count,
+            "illegalAttempts": illegal_attempts,
+            "executedIllegalMutations": illegal_mutations,
             "submissions": submissions,
         }
         self.tick_logs.append(tick_record)
@@ -865,7 +948,8 @@ class OnlineClosedLoopRunner:
         fallback_count = sum(
             1
             for t in self.tick_logs
-            if (t.get("backendStats") or {}).get("fallbackTriggered")
+            for order in t["workOrders"]
+            if order["backendStats"].get("fallbackTriggered")
         )
         total_illegal_exec = sum(int(t.get("executedIllegalMutations", 0)) for t in self.tick_logs)
 

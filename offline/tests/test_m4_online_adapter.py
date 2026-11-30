@@ -12,6 +12,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 from b03_offline.agents import (
@@ -68,6 +69,9 @@ class _MockOfficialSimulatorState:
         self.inject_rate_limit_once = False
         self._rate_limit_fired = False
         self.poll_count = 0
+        self.vanished_service: str | None = None
+        self.path_cooldown_errors = 0
+        self.path_requests: list[dict[str, Any]] = []
 
     def trigger_degrade_event(self) -> None:
         if self.degrade_applied:
@@ -199,23 +203,28 @@ def _start_mock_simulator(
                 return
 
             if path == "/api/open/v1/services":
+                services = [
+                    {
+                        "serviceId": state.svc.service_id,
+                        "category": state.svc.category,
+                        "serviceType": state.svc.service_type,
+                        "srcNodeId": state.svc.src_node_id,
+                        "dstNodeId": state.svc.dst_node_id,
+                        "priority": state.svc.priority,
+                        "status": "running",
+                    }
+                ]
+                if state.vanished_service:
+                    services.insert(0, {"serviceId": state.vanished_service, "status": "running"})
                 self._send_envelope(
                     0,
                     "ok",
-                    {
-                        "services": [
-                            {
-                                "serviceId": state.svc.service_id,
-                                "category": state.svc.category,
-                                "serviceType": state.svc.service_type,
-                                "srcNodeId": state.svc.src_node_id,
-                                "dstNodeId": state.svc.dst_node_id,
-                                "priority": state.svc.priority,
-                                "status": "running",
-                            }
-                        ]
-                    },
+                    {"services": services},
                 )
+                return
+
+            if state.vanished_service and path == f"/api/open/v1/services/{state.vanished_service}":
+                self._send_envelope(1003, "service not found", None, status=404)
                 return
 
             if path == f"/api/open/v1/services/{state.svc.service_id}":
@@ -284,6 +293,13 @@ def _start_mock_simulator(
                 return
 
             if path == f"/api/open/v1/services/{state.svc.service_id}/path":
+                state.path_requests.append(body)
+                if state.path_cooldown_errors:
+                    state.path_cooldown_errors -= 1
+                    self._send_envelope(
+                        1004, "操作过于频繁：同一路径 1 秒内只允许变更一次", None, status=409,
+                    )
+                    return
                 req_id = str(body.get("requestId") or "")
                 if req_id in state.path_receipts:
                     self._send_envelope(0, "ok", state.path_receipts[req_id])
@@ -296,6 +312,7 @@ def _start_mock_simulator(
                         1004,
                         "path does not meet QoS or connectivity",
                         {"result": "rejected", "reason": "; ".join(ev.failure_reasons())},
+                        status=409,
                     )
                     return
                 state.current_path = list(link_ids)
@@ -324,6 +341,157 @@ class TestM4OnlineAdapter(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.project_root = find_project_root(Path(__file__).resolve().parent)
+
+    def _mock_client(self, state: _MockOfficialSimulatorState, **kwargs: Any) -> OfficialSimulatorClient:
+        server, _, base_url = _start_mock_simulator(state)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return OfficialSimulatorClient(base_url=base_url, open_token=state.token, **kwargs)
+
+    def test_sync_snapshot_skips_vanished_service_404_1003(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.vanished_service = "BGV0006"
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+
+        ctrl = runner.sync_snapshot()
+
+        self.assertEqual(set(ctrl.services), {state.svc.service_id})
+        self.assertEqual(runner.service_status[state.vanished_service], "finished")
+        self.assertNotIn(state.vanished_service, runner.service_actuals)
+        vanished_call = next(log for log in client.call_log if log["path"].endswith("/BGV0006"))
+        self.assertEqual((vanished_call["httpStatus"], vanished_call["code"]), (404, 1003))
+
+    def test_set_service_path_retries_on_1004_cooldown(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        client = self._mock_client(state, max_retries=2)
+        service = state.svc
+        link_ids = list(state.current_path)
+        post_args = dict(
+            service_id=service.service_id,
+            src_node_id=service.src_node_id,
+            dst_node_id=service.dst_node_id,
+            link_ids=link_ids,
+        )
+
+        state.path_cooldown_errors = 1
+        with patch("b03_offline.online_adapter.time.sleep") as sleep:
+            receipt = client.set_service_path(**post_args, request_id="retry-cooldown")
+        sleep.assert_called_once_with(1.05)
+        self.assertEqual(receipt["result"], "accepted")
+        self.assertEqual(state.path_requests[0], state.path_requests[1])
+        self.assertEqual([h["retryOf"] for h in state.seen_headers], [None, "retry-cooldown"])
+        self.assertEqual([log["code"] for log in client.call_log], [1004, 0])
+        self.assertEqual(client.retry_count, 1)
+        self.assertEqual(client.rate_limit_hits, 0)
+
+        state.path_cooldown_errors = 3
+        with patch("b03_offline.online_adapter.time.sleep") as sleep:
+            with self.assertRaises(SimulatorAPIError) as exhausted:
+                client.set_service_path(**post_args, request_id="exhausted-cooldown")
+        self.assertEqual(sleep.call_args_list, [call(1.05), call(1.05)])
+        self.assertEqual((exhausted.exception.http_status, exhausted.exception.code), (409, 1004))
+
+        state.trigger_degrade_event()
+        with patch("b03_offline.online_adapter.time.sleep") as sleep:
+            with self.assertRaises(SimulatorAPIError) as permanent:
+                client.set_service_path(**post_args, request_id="path-qos-conflict")
+        sleep.assert_not_called()
+        self.assertEqual((permanent.exception.http_status, permanent.exception.code), (409, 1004))
+        self.assertEqual(permanent.exception.data["result"], "rejected")
+
+    def _multi_service_client(self) -> Mock:
+        client = Mock(spec=OfficialSimulatorClient)
+        client.poll_events.return_value = {"events": []}
+        client.get_topology.return_value = {"nodes": [{"nodeId": "N1"}, {"nodeId": "N2"}]}
+        client.get_links.return_value = [
+            {"linkId": "L1", "srcNodeId": "N1", "dstNodeId": "N2", "params": {"bandwidthBps": 10}}
+        ]
+        services = {
+            sid: {
+                "serviceId": sid,
+                "srcNodeId": "N1",
+                "dstNodeId": "N2",
+                "priority": priority,
+                "requirement": {"bandwidthBps": 2},
+            }
+            for sid, priority in (("TSV0001", 1), ("TSV0002", 9), ("TSV0003", 5))
+        }
+        client.get_services.return_value = list(services.values())
+        client.get_service_detail.side_effect = lambda sid, *, agent_id: services[sid]
+        client.next_request_id.side_effect = ["request-1", "request-2", "request-3"]
+        client.set_service_path.return_value = {"result": "accepted"}
+        return client
+
+    def test_chunked_work_order_dispatch(self) -> None:
+        for size, expected_chunks in (
+            (1, [["TSV0002"], ["TSV0003"], ["TSV0001"]]),
+            (2, [["TSV0002", "TSV0003"], ["TSV0001"]]),
+        ):
+            with self.subTest(chunk_size=size):
+                client = self._multi_service_client()
+                runner = OnlineClosedLoopRunner(
+                    client, MockLLMBackend(), fallback_backend=RuleDecisionBackend(),
+                    config=OnlineRunnerConfig(chunk_size=size),
+                )
+                with (
+                    patch("b03_offline.online_adapter.time.monotonic", return_value=10.0),
+                    patch("b03_offline.online_adapter.time.sleep") as sleep,
+                ):
+                    record = runner.run_once(tick_idx=1)
+
+                orders = record["workOrders"]
+                self.assertEqual([order["serviceIds"] for order in orders], expected_chunks)
+                self.assertEqual(len({order["workOrderId"] for order in orders}), len(expected_chunks))
+                self.assertEqual([s["serviceId"] for s in record["submissions"]], ["TSV0002", "TSV0003", "TSV0001"])
+                self.assertTrue(all(s["result"] == "accepted" for s in record["submissions"]))
+                self.assertEqual(sleep.call_args_list, [call(1.05), call(1.05)])
+                self.assertEqual(record["toolCallCount"], 6)
+                self.assertEqual(record["backendStats"]["llmCalls"], sum(o["backendStats"]["llmCalls"] for o in orders))
+                self.assertFalse(record["backendStats"]["fallbackTriggered"])
+                self.assertEqual(record["executedIllegalMutations"], 0)
+
+    def test_chunked_dispatch_replans_unsubmitted_paths_after_rejection(self) -> None:
+        client = self._multi_service_client()
+        client.set_service_path.side_effect = [
+            {"result": "rejected"}, {"result": "accepted"}, {"result": "accepted"},
+        ]
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(chunk_size=2))
+        with patch("b03_offline.online_adapter.time.sleep"):
+            record = runner.run_once(tick_idx=1)
+
+        self.assertEqual(client.get_topology.call_count, 2)
+        self.assertEqual([o["serviceIds"] for o in record["workOrders"]], [["TSV0002", "TSV0003"], ["TSV0003", "TSV0001"]])
+        self.assertEqual([s["result"] for s in record["submissions"]], ["rejected", "accepted", "accepted"])
+        self.assertEqual(runner.controller.active_paths, {"TSV0001": ("L1",), "TSV0002": None, "TSV0003": ("L1",)})
+
+    def test_idle_snapshot_refreshes_only_when_rx_check_is_due(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.actual_metrics = {}
+        client = self._mock_client(state)
+        runner = OnlineClosedLoopRunner(
+            client, RuleDecisionBackend(), config=OnlineRunnerConfig(enable_rx_trigger=True, rx_check_interval_sec=10),
+        )
+        with (
+            patch.object(client, "get_service_detail", wraps=client.get_service_detail) as get_detail,
+            patch("b03_offline.online_adapter.time.monotonic", return_value=0.0) as clock,
+        ):
+            runner.run_once(tick_idx=1)
+            self.assertEqual(get_detail.call_count, 1)
+            clock.return_value = 2.0
+            record = runner.run_once(tick_idx=2)
+            self.assertEqual(record["eventsCount"], 1)
+            self.assertEqual(get_detail.call_count, 2)
+            clock.return_value = 4.0
+            record = runner.run_once(tick_idx=3)
+            self.assertFalse(record["acted"])
+            self.assertEqual(get_detail.call_count, 2)
+            self.assertEqual(client.call_log[-1]["path"], "/events")
+            clock.return_value = 10.0
+            state.actual_metrics = {"effBwBps": 0}
+            record = runner.run_once(tick_idx=4)
+            self.assertEqual(get_detail.call_count, 3)
+            self.assertEqual(record["targetServiceIds"], [state.svc.service_id])
 
     def test_client_headers_auth_rate_limit_retry_and_idempotency(self) -> None:
         """核验鉴权失败 1002、频控 1005 退避重试附带 X-Retry-Of 与路径下发 requestId 幂等。"""
@@ -476,6 +644,10 @@ class TestM4OnlineAdapter(unittest.TestCase):
                         "0",
                         "--max-ticks",
                         "3",
+                        "--chunk-size",
+                        "2",
+                        "--rx-check-interval",
+                        "7",
                         "--out-dir",
                         tmpdir,
                     ],

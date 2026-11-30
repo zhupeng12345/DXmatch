@@ -429,6 +429,7 @@ def _build_parser() -> argparse.ArgumentParser:
     online_cmd.add_argument("--poll-interval", type=float, default=1.0, help="事件轮询间隔秒数（官方要求 <=10s，默认 1.0）")
     online_cmd.add_argument("--max-ticks", type=int, default=30, help="最大轮询轮次（默认 30）")
     online_cmd.add_argument("--duration-sec", type=float, default=None, help="可选：最长运行秒数")
+    online_cmd.add_argument("--chunk-size", type=int, choices=(1, 2), default=1, help="每张工单的业务数（默认 1）")
     online_cmd.add_argument(
         "--capacity-mode",
         choices=[CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL],
@@ -445,6 +446,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--enable-rx-trigger",
         action="store_true",
         help="启用基于在线接收端 actual(rx) 实测指标超限的主动重路由触发",
+    )
+    online_cmd.add_argument(
+        "--rx-check-interval",
+        type=float,
+        default=10.0,
+        help="启用 rx 触发时，两次接收指标检查的最短间隔秒数（默认 10）",
     )
     online_cmd.add_argument("--out-dir", default="offline/runs/m4_online_latest", help="在线轨迹落盘目录")
     online_cmd.add_argument("--output", default=None, help="可选：将汇总 JSON 另存路径")
@@ -464,6 +471,8 @@ def _emit_json(payload: dict[str, Any], *, output_path: str | None, compact: boo
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "run-online" and not args.rx_check_interval > 0:
+        parser.error("--rx-check-interval 必须大于 0")
 
     try:
         project_root = (
@@ -623,6 +632,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     duration_sec=args.duration_sec,
                     enable_rx_trigger=args.enable_rx_trigger,
                     out_dir=out_dir,
+                    chunk_size=args.chunk_size,
+                    rx_check_interval_sec=args.rx_check_interval,
                 ),
             )
             result = runner.run(
