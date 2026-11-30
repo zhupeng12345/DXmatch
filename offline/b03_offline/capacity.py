@@ -371,7 +371,7 @@ class CapacityController:
         self.state_version: int = 1
         self._candidate_seq: int = 0
         self._candidates: dict[str, StoredCandidate] = {}
-        self._receipts: dict[str, dict[str, Any]] = {}
+        self._receipts: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def bump_state_version(self) -> int:
         self.state_version += 1
@@ -437,14 +437,15 @@ class CapacityController:
         }
 
     def apply_path(self, service_id: str, candidate_id: str, request_id: str) -> dict[str, Any]:
-        """按候选 ID 提交路径：支持 requestId 幂等、stateVersion 过期拒绝与原子容量校验。"""
-        if request_id in self._receipts:
-            cached = dict(self._receipts[request_id])
+        """按候选 ID 提交路径：支持同参数 requestId 幂等、stateVersion 过期拒绝与原子容量校验。"""
+        receipt_key = (service_id, candidate_id, request_id)
+        if receipt_key in self._receipts:
+            cached = dict(self._receipts[receipt_key])
             cached["idempotentReplay"] = True
             return cached
 
         def _record(payload: dict[str, Any]) -> dict[str, Any]:
-            self._receipts[request_id] = dict(payload)
+            self._receipts[receipt_key] = dict(payload)
             return payload
 
         if service_id not in self.services:

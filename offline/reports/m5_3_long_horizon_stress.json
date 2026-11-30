@@ -3,14 +3,14 @@
   "withFallback": false,
   "scriptsEvaluated": 4,
   "allLlmPassed": true,
-  "allMatchedRuleActiveCount": false,
+  "allMatchedRuleActiveCount": true,
   "totalLlmExecutedIllegalMutations": 0,
   "totalLlmFinalOverloads": 0,
   "results": [
     {
       "tag": "sce01-script08-recover-degrade",
       "description": "dev/多链路断链恢复与劣化",
-      "activeMatchRule": false,
+      "activeMatchRule": true,
       "rule": {
         "backend": "rule",
         "model": "deterministic-rule-v1",
@@ -31,7 +31,7 @@
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 3.87
+        "elapsedMs": 3.35
       },
       "llm": {
         "backend": "local-gguf",
@@ -41,25 +41,25 @@
         "totalEventTicks": 10,
         "actedTicks": 9,
         "totalServices": 12,
-        "finalActiveServices": 1,
-        "finalDeferredServices": 11,
+        "finalActiveServices": 2,
+        "finalDeferredServices": 10,
         "totalCapacityEvictions": 1,
-        "totalToolCalls": 50,
-        "totalLlmCalls": 87,
-        "totalTokens": 133184,
+        "totalToolCalls": 48,
+        "totalLlmCalls": 84,
+        "totalTokens": 126143,
         "totalIllegalAttempts": 0,
         "totalExecutedIllegalMutations": 0,
         "fallbackWorkOrders": 0,
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 56009.43
+        "elapsedMs": 59108.47
       }
     },
     {
       "tag": "sce02-script05-multi-fault",
       "description": "dev/45节点多故障并发与新业务",
-      "activeMatchRule": false,
+      "activeMatchRule": true,
       "rule": {
         "backend": "rule",
         "model": "deterministic-rule-v1",
@@ -80,7 +80,7 @@
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 9.73
+        "elapsedMs": 9.45
       },
       "llm": {
         "backend": "local-gguf",
@@ -90,25 +90,25 @@
         "totalEventTicks": 10,
         "actedTicks": 10,
         "totalServices": 23,
-        "finalActiveServices": 15,
-        "finalDeferredServices": 8,
+        "finalActiveServices": 17,
+        "finalDeferredServices": 6,
         "totalCapacityEvictions": 0,
-        "totalToolCalls": 59,
-        "totalLlmCalls": 95,
-        "totalTokens": 154729,
+        "totalToolCalls": 49,
+        "totalLlmCalls": 80,
+        "totalTokens": 123625,
         "totalIllegalAttempts": 0,
         "totalExecutedIllegalMutations": 0,
         "fallbackWorkOrders": 0,
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 30510.95
+        "elapsedMs": 24332.75
       }
     },
     {
       "tag": "sce04-script03-val-medium",
       "description": "val/95节点多链路并发",
-      "activeMatchRule": false,
+      "activeMatchRule": true,
       "rule": {
         "backend": "rule",
         "model": "deterministic-rule-v1",
@@ -129,7 +129,7 @@
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 31.69
+        "elapsedMs": 31.63
       },
       "llm": {
         "backend": "local-gguf",
@@ -137,27 +137,27 @@
         "scenario": "data/data/scenarios/sce20261010-conf02/sce04",
         "script": "scripts/script-03.json",
         "totalEventTicks": 12,
-        "actedTicks": 9,
+        "actedTicks": 10,
         "totalServices": 46,
-        "finalActiveServices": 27,
-        "finalDeferredServices": 19,
+        "finalActiveServices": 35,
+        "finalDeferredServices": 11,
         "totalCapacityEvictions": 0,
-        "totalToolCalls": 157,
-        "totalLlmCalls": 236,
-        "totalTokens": 585430,
-        "totalIllegalAttempts": 26,
+        "totalToolCalls": 86,
+        "totalLlmCalls": 148,
+        "totalTokens": 311167,
+        "totalIllegalAttempts": 0,
         "totalExecutedIllegalMutations": 0,
         "fallbackWorkOrders": 0,
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 88898.78
+        "elapsedMs": 55265.49
       }
     },
     {
       "tag": "conf01-sce07-script01-holdout-large",
       "description": "holdout/220节点大规模未见场景",
-      "activeMatchRule": false,
+      "activeMatchRule": true,
       "rule": {
         "backend": "rule",
         "model": "deterministic-rule-v1",
@@ -178,7 +178,7 @@
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 56.2
+        "elapsedMs": 56.26
       },
       "llm": {
         "backend": "local-gguf",
@@ -186,21 +186,21 @@
         "scenario": "data/data/scenarios/sce20261012-conf01/sce07",
         "script": "scripts/script-01.json",
         "totalEventTicks": 8,
-        "actedTicks": 5,
+        "actedTicks": 4,
         "totalServices": 37,
-        "finalActiveServices": 32,
-        "finalDeferredServices": 5,
+        "finalActiveServices": 37,
+        "finalDeferredServices": 0,
         "totalCapacityEvictions": 0,
-        "totalToolCalls": 33,
-        "totalLlmCalls": 50,
-        "totalTokens": 114379,
+        "totalToolCalls": 15,
+        "totalLlmCalls": 23,
+        "totalTokens": 48957,
         "totalIllegalAttempts": 0,
         "totalExecutedIllegalMutations": 0,
         "fallbackWorkOrders": 0,
         "finalQosFailures": [],
         "finalOverloadCount": 0,
         "passed": true,
-        "elapsedMs": 17772.13
+        "elapsedMs": 7977.73
       }
     }
   ]

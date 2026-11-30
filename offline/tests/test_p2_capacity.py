@@ -336,6 +336,37 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         self.assertEqual(payload["independentVerification"]["verdict"], "PASS")
         self.assertTrue(payload["independentVerification"]["capacityVerification"]["passed"])
 
+    def test_idempotency_key_scoped_by_service_and_candidate(self) -> None:
+        """同参数 (service_id, candidate_id, request_id) 返回幂等缓存；不同业务复用 req-1 不得互相误命中。"""
+        nodes = _mini_nodes()
+        links = {
+            "L_IN": Link("L_IN", "5g", "U1", "G1", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_MAIN": Link("L_MAIN", "5g", "G1", "G2", LinkParams(2.0, 1.0, 20_000_000, 1e-6, 0.001)),
+            "L_OUT": Link("L_OUT", "5g", "G2", "U2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+        }
+        services = {
+            "S1": _make_service("S1", "U1", "U2", 6_000_000, priority=7),
+            "S2": _make_service("S2", "U1", "U2", 6_000_000, priority=3),
+        }
+        ctrl = CapacityController(
+            NetworkGraph("idemp_scope", {"w": 4000.0, "h": 4000.0}, nodes, links),
+            services,
+            capacity_mode=CAPACITY_MODE_UNDIRECTED,
+        )
+        fp1 = ctrl.find_paths("S1")
+        r1 = ctrl.apply_path("S1", fp1["candidates"][0]["candidateId"], "req-1")
+        self.assertTrue(r1["accepted"])
+        # 同业务同候选同 req-1 -> 触发幂等重放
+        r1_dup = ctrl.apply_path("S1", fp1["candidates"][0]["candidateId"], "req-1")
+        self.assertTrue(r1_dup.get("idempotentReplay"))
+
+        # 不同业务 S2 也传 req-1 -> 必须真实生效，不得误命中 S1 的缓存！
+        fp2 = ctrl.find_paths("S2")
+        r2 = ctrl.apply_path("S2", fp2["candidates"][0]["candidateId"], "req-1")
+        self.assertTrue(r2["accepted"])
+        self.assertFalse(r2.get("idempotentReplay", False))
+        self.assertIsNotNone(ctrl.active_paths["S2"])
+
 
 if __name__ == "__main__":
     unittest.main()

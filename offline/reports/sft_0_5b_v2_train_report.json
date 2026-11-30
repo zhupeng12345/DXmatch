@@ -1,0 +1,33 @@
+{
+  "baseModel": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-Instruct",
+  "adapterOut": "/ExtHDD/Data/Data/models_shared/.tmp_b03/sft_0_5b_v2/lora_adapter",
+  "mergedOut": "/ExtHDD/Data/Data/models_shared/Qwen2.5-0.5B-B03-SFT-v2",
+  "trainSamples": 608,
+  "valSamples": 90,
+  "epochs": 3,
+  "totalSeconds": 379.67,
+  "history": [
+    {
+      "epoch": 0,
+      "val_loss": 0.89687
+    },
+    {
+      "epoch": 1,
+      "train_loss": 0.13222,
+      "val_loss": 0.00407,
+      "lr": 0.00023957
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.00282,
+      "val_loss": 0.00316,
+      "lr": 8.268e-05
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.00107,
+      "val_loss": 0.00357,
+      "lr": 0.0
+    }
+  ]
+}

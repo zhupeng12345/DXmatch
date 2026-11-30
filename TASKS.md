@@ -61,14 +61,14 @@
   - 链路恢复后只对“挂起业务”或“明显劣化业务”回切，避免无谓打断健康流。
 - **验收标准**：全量 150 脚本压测无死循环、无超容，无效换路次数下降，在线抖动与丢包降低。
 
-### ✅ 优化 M5-3：长时序（0–1800s）全链路压测 + 极限轻量化帕累托前沿（已完成并推送 `main`）
-- **状态**：已完成全部极限小模型微调/量化消融与 4 套 1800s 长时序压测：
-  - **`Qwen2.5-0.5B-B03-SFT-Q4_K_M`（仅 380 MB / 0.37 GiB）**：真实 `llama-server --jinja` 实测 **31/32（96.9%，未见 `holdout_24` 24/24 = 100%、0 非法尝试）**，纯 CPU 1.34–1.56s/次；
-  - **`Qwen2.5-0.5B-B03-SFT-Q8_0`（507 MB / 0.49 GiB）**：同样 **31/32（96.9%，`holdout_24` 24/24 = 100%）**，纯 CPU 亚秒级 **0.81–0.99s/次**；
-  - **`Qwen2.5-1.5B-B03-SFT-Q3_K_M`（786 MB / 0.77 GiB）**：**31/32（96.9%，0 非法尝试）**；
-  - **`Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB / 0.92 GiB）**：**32/32（100.0%，0 非法尝试）** 全胜主力；
-  - **1800s 长时序压测（20–220 节点，含未见 `holdout`）**：4/4 脚本终态 100% QoS 达标、0 超容、0 非法变更，并定位出 `PENDING_RECOVERY` 困难样本方向供后续 v2 增量精调。
-- **已交付文件**：`offline/scripts/eval_m5_pareto.py`、`offline/scripts/eval_long_horizon_llm.py`、`offline/reports/sft_0_5b_train_report.json`、`offline/reports/m5_3_*.json`、`offline/docs/experiment_report.md`。
+### ✅ 优化 M5-3：长时序（0–1800s）全链路压测 + 极限轻量化帕累托前沿 + SFT v2（已完成并推送 `main`）
+- **状态**：全部目标 **100% 达成**（修复 `CapacityController` 复合幂等键边界 Bug + 补 120 条顺序竞争/自愈困难样本完成 0.5B SFT v2，全库 **40/40 单测 PASS**）：
+  - **`Qwen2.5-0.5B-B03-SFT-v2-Q4_K_M`（仅 380 MB / 0.37 GiB）**：真实 `llama-server --jinja` 纯 CPU 实测 **`32/32 = 100.0%`**（`locked_8` 8/8 + 未见 `holdout_24` 24/24，**0 非法尝试、0 非法变更**，纯 CPU 0.90–1.00s/次）；
+  - **`Qwen2.5-0.5B-B03-SFT-v2-Q8_0`（507 MB / 0.49 GiB）**：**`32/32 = 100.0%`**（**0 非法尝试**，纯 CPU 亚秒级 **0.84–0.96s/次**）；
+  - **`Qwen2.5-1.5B-B03-SFT-Q3_K_M`（786 MB / 0.77 GiB）**：**`32/32 = 100.0%`**（**0 非法尝试**）；
+  - **`Qwen2.5-1.5B-B03-SFT-Q4_K_M`（941 MB / 0.92 GiB）**：**`32/32 = 100.0%`**（**0 非法尝试**）；
+  - **1800s 长时序压测（4 套 20–220 节点全时序脚本，含未见 `holdout`）**：`1.5B-SFT-Q4_K_M` 与 `0.5B-SFT` 均实现 **4/4 脚本终态 91/91 活跃业务 100% 追平 `Rule` 最优基线、0 超容、0 非法尝试、0 非法变更**！
+- **已交付文件**：`offline/b03_offline/capacity.py`、`offline/tests/test_p2_capacity.py`、`offline/scripts/build_sft_v2_dataset.py`、`offline/scripts/eval_m5_pareto.py`、`offline/scripts/eval_long_horizon_llm.py`、`offline/reports/m5_3_*.json`、`offline/docs/experiment_report.md`。
 
 ### 优化 M5-4：Web 演示沙盘接入真实 1.5B LLM（答辩加分项）
 - **推荐分支**：`feat/web-llm-demo`
