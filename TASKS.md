@@ -70,12 +70,12 @@
   - **1800s 长时序压测（4 套 20–220 节点全时序脚本，含未见 `holdout`）**：`1.5B-SFT-Q4_K_M` 与 `0.5B-SFT` 均实现 **4/4 脚本终态 91/91 活跃业务 100% 追平 `Rule` 最优基线、0 超容、0 非法尝试、0 非法变更**！
 - **已交付文件**：`offline/b03_offline/capacity.py`、`offline/tests/test_p2_capacity.py`、`offline/scripts/build_sft_v2_dataset.py`、`offline/scripts/eval_m5_pareto.py`、`offline/scripts/eval_long_horizon_llm.py`、`offline/reports/m5_3_*.json`、`offline/docs/experiment_report.md`。
 
-### 优化 M5-4：Web 演示沙盘接入真实 1.5B LLM（答辩加分项）
-- **推荐分支**：`feat/web-llm-demo`
-- **做什么**：
-  - 在 `offline/web/index.html` 与 `offline/b03_offline/web_server.py` 中增加「规则引擎 vs 真实 1.5B-SFT 模型」切换开关；
-  - 实时展示模型发出的工具调用过程、推理耗时、Token 消耗与五路对比图表，用于录制答辩演示视频。
-- **验收标准**：网页端一键切换顺畅，无后端服务时优雅提示并可无缝切回规则引擎。
+### ✅ 优化 M5-4：Web 演示沙盘接入真实 380 MB `0.5B-SFT-v2` 冠军模型（已完成并推送 `main`）
+- **状态**：已完成并在 `8765` 沙盘联调通过（全库 **43/43 单测 PASS**，含离线优雅降级、Mock 对决、在线 `/v1/models` 探测与实时 380 MB 真机烟雾验收）：
+  - **后端新增 API**（纯 Python 标准库）：`GET /api/llm/status`（轻量探测本地 OpenAI 兼容服务并下发 32 道锁定/未见留出题目）、`GET /api/reports/pareto`（直读 `offline/reports/` 中经过独立验证的 Pareto 前沿与 1800s 长时序数据）、`POST /api/llm/run-case`（同题实时对决 `Rule vs 真实 LLM / Mock LLM`，支持 M4-3 降级开关与拓扑快照返回）；`serve` 子命令新增 `--llm-base-url` / `--llm-model` / `--llm-api-key`。
+  - **前端答辩面板**（延续 `awesome-design-md` Linear Dark / Vercel Light 双主题）：新增「🤖 380MB 实机对决」模式，支持 32 道真题（8 核心 + 24 未见大拓扑）一键同题实机对决、双栏耗时/Token/非法尝试/非法变更对照、实时路径拓扑高亮预览、OpsAgent A2A 工单与 ResCtlAgent 逐步工具调用回执时间线、独立 5 项核验清单，以及 Pareto 轻量化前沿对比条形图 + 1800s 长时序追平规则对照表；推理服务离线时自动提示并可一键切入 `Rule vs Mock` 演练或开启规则兜底。
+  - **真机实测烟雾验收**（`8765` → `18080` 真实 380 MB `qwen2.5-0.5b-b03-sft-v2`，纯 CPU 零显存、零兜底）：`case-01`（劣化换路）、`case-06`（10M 抢带宽 + 过期候选拒收）、`holdout-01`（220 节点未见大拓扑）全部 **PASS**，**0 非法尝试、0 非法修改**。
+- **已交付文件**：`offline/b03_offline/web_server.py`、`offline/b03_offline/cli.py`、`offline/web/index.html`、`offline/scripts/serve_sft_0_5b_v2.sh`、`offline/tests/test_web_server.py`。
 
 ---
 

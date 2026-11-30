@@ -365,11 +365,26 @@ def _build_parser() -> argparse.ArgumentParser:
     # Web 沙盘服务（awesome-design-md Linear Dark / Vercel Light 风格）
     serve_cmd = subparsers.add_parser(
         "serve",
-        help="启动 B03 离线可视化推演沙盘网页服务（Linear Dark / Vercel Light 风格）",
+        help="启动 B03 离线可视化推演沙盘网页服务（Linear Dark / Vercel Light 风格，支持实时 0.5B-SFT-v2 模型对决）",
     )
     serve_cmd.add_argument("--project-root", default=None, help="项目根目录路径")
     serve_cmd.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     serve_cmd.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    serve_cmd.add_argument(
+        "--llm-base-url",
+        default="http://127.0.0.1:18080/v1",
+        help="实时对决面板连接的 OpenAI 兼容 LLM 地址（默认 http://127.0.0.1:18080/v1）",
+    )
+    serve_cmd.add_argument(
+        "--llm-model",
+        default="qwen2.5-0.5b-b03-sft-v2",
+        help="实时对决面板默认模型名（默认 qwen2.5-0.5b-b03-sft-v2）",
+    )
+    serve_cmd.add_argument(
+        "--llm-api-key",
+        default="",
+        help="可选：实时对决面板 LLM Bearer 密钥（本地 llama-server 留空即可）",
+    )
 
     # M4-2: 对接官方仿真软件公开 HTTP API（10100/api/open/v1）在线闭环
     online_cmd = subparsers.add_parser(
@@ -557,7 +572,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if all_ok else 1
 
         if args.command == "serve":
-            run_web_server(project_root, host=args.host, port=args.port)
+            run_web_server(
+                project_root,
+                host=args.host,
+                port=args.port,
+                llm_base_url=args.llm_base_url,
+                llm_model=args.llm_model,
+                llm_api_key=args.llm_api_key,
+            )
             return 0
 
         if args.command == "run-online":

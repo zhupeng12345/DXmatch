@@ -461,6 +461,163 @@
       border: 1px solid var(--border-subtle); font-size: 11.5px;
     }
 
+    /* =========================================================================
+       M5-4: Live 380MB 0.5B-SFT-v2 Duel & Pareto Dashboard
+       ========================================================================= */
+    .llm-stage-view {
+      grid-row: 1 / -1;
+      overflow-y: auto;
+      padding: 16px 18px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-height: 0;
+    }
+    .duel-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 1160px) {
+      .duel-grid { grid-template-columns: 1fr; }
+    }
+    .duel-card {
+      padding: 13px 14px;
+      border-radius: 9px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .duel-card.highlight-llm {
+      border-color: var(--accent-border);
+      background: linear-gradient(180deg, var(--accent-soft) 0%, var(--bg-surface) 38%);
+    }
+    .duel-card.is-pass { border-top: 2px solid var(--ok); }
+    .duel-card.is-fail { border-top: 2px solid var(--err); }
+    .duel-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .duel-metric {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+    .duel-metric .m-lbl { font-size: 10.5px; color: var(--text-muted); }
+    .duel-metric .m-val { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+
+    .llm-topo-box {
+      border-radius: 9px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      padding: 10px 12px;
+    }
+    #llmTopoSvg {
+      width: 100%;
+      height: 220px;
+      display: block;
+      border-radius: 6px;
+      background: var(--bg-well);
+      background-image:
+        linear-gradient(to right, var(--map-grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--map-grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    .pareto-card {
+      padding: 14px 16px;
+      border-radius: 9px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .pareto-row {
+      display: grid;
+      grid-template-columns: 235px 76px 1fr 125px;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+    }
+    .pareto-row.is-champ {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .pareto-bar-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      overflow: hidden;
+    }
+    .pareto-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+    .lh-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+    }
+    .lh-table th, .lh-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: left;
+    }
+    .lh-table th { color: var(--text-muted); font-weight: 600; font-size: 11px; }
+    .case-scroll {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 290px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .suite-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .suite-tab {
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+      font-size: 11px;
+      cursor: pointer;
+      text-align: center;
+    }
+    .suite-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+    }
+
     .hidden { display: none !important; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
@@ -477,12 +634,16 @@
 
       <div class="topbar-center">
         <div class="segmented">
-          <button id="modeStoryBtn" class="active" onclick="switchAppMode('story')">🎬 新手互动剧场（推荐）</button>
-          <button id="modeSandboxBtn" onclick="switchAppMode('sandbox')">🧪 专家自由沙盘（150 脚本）</button>
+          <button id="modeStoryBtn" class="active" onclick="switchAppMode('story')">🎬 新手互动剧场</button>
+          <button id="modeSandboxBtn" onclick="switchAppMode('sandbox')">🧪 专家沙盘（150 脚本）</button>
+          <button id="modeLlmBtn" onclick="switchAppMode('llm')">🤖 380MB 实机对决</button>
         </div>
       </div>
 
       <div class="topbar-right">
+        <span class="pill" id="topbarLlmPill" style="cursor:pointer" onclick="switchAppMode('llm')" title="点击进入 380MB 0.5B-SFT-v2 实时对决看板">
+          <span class="dot"></span>检测 LLM...
+        </span>
         <span class="pill warn" title="所有计算均来自真实离线 Python 引擎，非在线 rx 实测">
           <span class="dot"></span>离线复算 · 非在线实测
         </span>
@@ -562,6 +723,58 @@
             <div><b>设计规范</b>：基于 <span class="mono">awesome-design-md</span> 的 Linear Dark / Vercel Light 双主题（见 <span class="mono">offline/web/DESIGN.md</span>）。</div>
           </div>
         </div>
+
+        <!-- M5-4 Live LLM Duel Rail -->
+        <div id="llmRail" class="hidden">
+          <div class="section-label">
+            <span>本地小模型推理状态</span>
+            <button class="btn-ghost" style="padding:2px 7px;font-size:10.5px" onclick="refreshLlmStatus()">刷新</button>
+          </div>
+          <div class="card" style="margin-bottom:10px;padding:9px 10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px">
+              <span id="llmRailStatusPill" class="pill"><span class="dot"></span>探测中...</span>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">380 MB · 0 显存</span>
+            </div>
+            <div id="llmRailStatusMsg" style="font-size:11px;color:var(--text-muted);line-height:1.45"></div>
+            <details style="margin-top:6px">
+              <summary style="font-size:11px;color:var(--text-muted);cursor:pointer">推理接口设置 ▾</summary>
+              <div style="margin-top:6px">
+                <div class="field"><label>OpenAI Base URL</label><input type="text" id="llmBaseUrlInput" class="mono" value="http://127.0.0.1:18080/v1" oninput="this.dataset.touched='1'" /></div>
+                <div class="field" style="margin-bottom:0"><label>Model 名称</label><input type="text" id="llmModelInput" class="mono" value="qwen2.5-0.5b-b03-sft-v2" oninput="this.dataset.touched='1'" /></div>
+              </div>
+            </details>
+          </div>
+
+          <div class="section-label">
+            <span>选择实机对决题目</span>
+            <span class="mono" style="font-size:10px" id="llmCaseCountBadge">32 题</span>
+          </div>
+          <div class="suite-tabs">
+            <button class="suite-tab active" id="suiteTabLocked" onclick="setLlmSuiteFilter('locked_8')">核心 8 题</button>
+            <button class="suite-tab" id="suiteTabHoldout" onclick="setLlmSuiteFilter('holdout_24')">未见 24 题</button>
+            <button class="suite-tab" id="suiteTabAll" onclick="setLlmSuiteFilter('all')">全部 32</button>
+          </div>
+          <div class="case-scroll" id="llmCaseList"></div>
+
+          <div class="divider" style="margin:10px 0"></div>
+
+          <div class="field">
+            <label>对决模式</label>
+            <select id="llmRunModeSelect">
+              <option value="compare">⚡ 同题实机对决（Rule vs 真实 LLM）</option>
+              <option value="llm">🤖 仅运行真实 LLM</option>
+              <option value="rule">📐 仅运行确定性规则引擎</option>
+              <option value="compare-mock">🧪 离线演练（Rule vs Mock LLM）</option>
+            </select>
+          </div>
+          <label class="toggle-row" title="开启后，若 LLM 超时或网络断开，系统自动降级到 RuleDecisionBackend 零中断兜底">
+            <span>M4-3 异常降级规则兜底</span>
+            <input type="checkbox" id="llmFallbackChk" />
+          </label>
+          <button class="btn-primary" id="runLlmDuelBtn" onclick="runLiveLlmDuel()">
+            ⚡ 开始同题实机对决
+          </button>
+        </div>
       </aside>
 
       <!-- CENTER STAGE -->
@@ -629,6 +842,66 @@
           </div>
           <div class="timeline-strip" id="timelineStrip"></div>
         </div>
+
+        <!-- M5-4 Live 380MB LLM Duel & Pareto Stage View -->
+        <div class="llm-stage-view hidden" id="llmStageView">
+          <div class="narration-banner tone-accent" style="border-radius:9px;border:1px solid var(--border-subtle);border-left:3px solid var(--accent)" id="llmCaseBanner">
+            <div class="narration-top">
+              <div class="narration-headline" id="llmBannerTitle">🤖 380 MB 冠军小模型（Qwen2.5-0.5B-B03-SFT-v2）答辩实机对决</div>
+              <span class="pill accent mono" id="llmBannerSplitPill">locked_8 · dev</span>
+            </div>
+            <div class="narration-body" id="llmBannerDesc">
+              点击左侧「⚡ 开始同题实机对决」，实时向本地纯 CPU 零显存的 380 MB 0.5B-SFT-v2 模型派发 OpsAgent 工单，与确定性规则基线同台比拼工具调用、延迟与独立五项 QoS 验收。
+            </div>
+          </div>
+
+          <div id="llmDuelErrorBox" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:var(--warn-soft);color:var(--text-primary);font-size:12px"></div>
+
+          <!-- Side-by-side Live Duel Cards -->
+          <div class="duel-grid" id="llmDuelGrid">
+            <div class="duel-card">
+              <div class="card-header" style="margin-bottom:0">
+                <span class="card-title">📐 确定性规则引擎（Rule Baseline）</span>
+                <span class="pill"><span class="dot"></span>待运行</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted)">作为毫秒级零错误上界对照组，输出完全相同的工具调用契约与独立五项 QoS 验收。</div>
+            </div>
+            <div class="duel-card highlight-llm">
+              <div class="card-header" style="margin-bottom:0">
+                <span class="card-title">🤖 真实 380MB 0.5B-SFT-v2（纯 CPU）</span>
+                <span class="pill accent"><span class="dot"></span>待运行</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted)">通过本地 OpenAI 兼容接口实时推理，每步工具调用均由 Python 硬校验层守门，确保已执行非法修改数 = 0。</div>
+            </div>
+          </div>
+
+          <!-- Live Topology Preview of Chosen Path -->
+          <div class="llm-topo-box hidden" id="llmTopoCard">
+            <div class="card-header" style="margin-bottom:6px">
+              <span class="card-title" id="llmTopoTitle">🗺️ 实机决策路径拓扑快照</span>
+              <span class="mono" style="font-size:11px;color:var(--text-muted)" id="llmTopoMeta"></span>
+            </div>
+            <svg id="llmTopoSvg" viewBox="0 0 840 220" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+
+          <!-- Pareto Frontier + 1800s Long-Horizon Verified Reports -->
+          <div class="pareto-card">
+            <div class="card-header" style="margin-bottom:2px">
+              <span class="card-title">🏆 M5-3 极限轻量化 Pareto 前沿（32 道离线用例：8 核心 + 24 未见大拓扑）</span>
+              <span class="pill pass mono" style="font-size:10.5px">380 MB 达到 32/32 = 100%</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted)" id="paretoScopeNotice">加载已验证的离线评测报告中...</div>
+            <div id="paretoChartList" style="display:flex;flex-direction:column;gap:6px"></div>
+
+            <div class="divider" style="margin:4px 0"></div>
+
+            <div class="card-header" style="margin-bottom:0">
+              <span class="card-title">⏱️ 1800s 长时序多事件压测（4 脚本 20–220 节点，纯 LLM 无规则兜底）</span>
+              <span class="pill pass mono" style="font-size:10.5px">91/91 业务 100% 追平规则</span>
+            </div>
+            <div id="longHorizonContainer"></div>
+          </div>
+        </div>
       </section>
 
       <!-- RIGHT INSPECTOR -->
@@ -689,12 +962,46 @@
             <div class="svc-list" id="svcList"></div>
           </div>
         </div>
+
+        <!-- M5-4 Live LLM Inspector -->
+        <div id="llmInspector" class="hidden" style="display:flex;flex-direction:column;gap:11px">
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">🔵 OpsAgent 派发工单（A2A）</span>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="llmWoIdBadge">-</span>
+            </div>
+            <div id="llmWorkOrderBox" style="font-size:11.5px;color:var(--text-muted)">运行一次实机对决后，这里将展示真实 A2A 工单与受影响业务诊断。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">🟣 ResCtlAgent 真实工具调用链</span>
+              <div class="segmented" style="padding:1px">
+                <button id="traceTabLlm" class="active" style="padding:2px 7px;font-size:10.5px" onclick="setLlmTraceTab('llm')">LLM 轨迹</button>
+                <button id="traceTabRule" style="padding:2px 7px;font-size:10.5px" onclick="setLlmTraceTab('rule')">Rule 轨迹</button>
+              </div>
+            </div>
+            <div class="a2a-list" id="llmToolTraceList">
+              <div style="font-size:11.5px;color:var(--text-muted)">等待实机运行结果...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">✅ 独立校验器硬核验清单</span>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)" id="llmCheckSummary">-</span>
+            </div>
+            <div id="llmChecksList" style="display:flex;flex-direction:column;gap:5px">
+              <div style="font-size:11.5px;color:var(--text-muted)">含零超容账本重算、零非法修改、过期候选拒收等。</div>
+            </div>
+          </div>
+        </div>
       </aside>
     </main>
   </div>
 
   <script>
-    let appMode = 'story'; // 'story' | 'sandbox'
+    let appMode = 'story'; // 'story' | 'sandbox' | 'llm'
     let stories = [];
     let currentStoryIdx = 0;
     let currentActIdx = 0;
@@ -705,6 +1012,15 @@
     let sandboxFrameIdx = 0;
     let selectedSandboxSvc = null;
     let sandboxTimer = null;
+
+    // M5-4 Live 380MB LLM Duel State
+    let llmStatus = null;
+    let llmCases = [];
+    let llmSuiteFilter = 'locked_8';
+    let selectedLlmCaseId = null;
+    let paretoData = null;
+    let lastLlmDuel = null;
+    let llmTraceTab = 'llm';
 
     let spotlightOn = true;
     let smartLayoutOn = true;
@@ -745,20 +1061,35 @@
       appMode = mode;
       document.getElementById('modeStoryBtn').classList.toggle('active', mode === 'story');
       document.getElementById('modeSandboxBtn').classList.toggle('active', mode === 'sandbox');
+      document.getElementById('modeLlmBtn').classList.toggle('active', mode === 'llm');
 
       const isStory = mode === 'story';
-      document.getElementById('storyRail').classList.toggle('hidden', !isStory);
-      document.getElementById('sandboxRail').classList.toggle('hidden', isStory);
-      document.getElementById('narrationBanner').classList.toggle('hidden', !isStory);
-      document.getElementById('storyDock').classList.toggle('hidden', !isStory);
-      document.getElementById('sandboxDock').classList.toggle('hidden', isStory);
-      document.getElementById('storyInspector').classList.toggle('hidden', !isStory);
-      document.getElementById('sandboxInspector').classList.toggle('hidden', isStory);
+      const isSandbox = mode === 'sandbox';
+      const isLlm = mode === 'llm';
 
-      resetZoom();
-      if (!isStory && !simData) {
+      document.getElementById('storyRail').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxRail').classList.toggle('hidden', !isSandbox);
+      document.getElementById('llmRail').classList.toggle('hidden', !isLlm);
+
+      document.getElementById('narrationBanner').classList.toggle('hidden', !isStory);
+      document.getElementById('canvasWrap').classList.toggle('hidden', isLlm);
+      document.getElementById('storyDock').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxDock').classList.toggle('hidden', !isSandbox);
+      document.getElementById('llmStageView').classList.toggle('hidden', !isLlm);
+
+      document.getElementById('storyInspector').classList.toggle('hidden', !isStory);
+      document.getElementById('sandboxInspector').classList.toggle('hidden', !isSandbox);
+      document.getElementById('llmInspector').classList.toggle('hidden', !isLlm);
+
+      if (isSandbox && !simData) {
+        resetZoom();
         runCustomSimulation();
+      } else if (isLlm) {
+        refreshLlmStatus();
+        renderParetoReports();
+        if (lastLlmDuel) renderLlmDuelResult(lastLlmDuel);
       } else {
+        resetZoom();
         renderActiveView();
       }
     }
@@ -809,7 +1140,7 @@
           if (e.key === 'ArrowRight') stepAct(1);
           else if (e.key === 'ArrowLeft') stepAct(-1);
           else if (e.key === ' ') { e.preventDefault(); toggleStoryAutoPlay(); }
-        } else {
+        } else if (appMode === 'sandbox') {
           if (e.key === 'ArrowRight') stepSandboxFrame(1);
           else if (e.key === 'ArrowLeft') stepSandboxFrame(-1);
           else if (e.key === ' ') { e.preventDefault(); toggleSandboxPlay(); }
@@ -817,6 +1148,9 @@
       });
 
       selectStory(0, false);
+
+      // 异步加载 M5-4 实时 LLM 状态与 Pareto 报告（不阻塞首屏剧场）
+      Promise.all([refreshLlmStatus(), loadParetoReports()]).catch(() => {});
     }
 
     /* =========================================================================
@@ -880,7 +1214,8 @@
 
     function renderActiveView() {
       if (appMode === 'story') renderStoryView();
-      else if (simData) renderSandboxFrame();
+      else if (appMode === 'sandbox' && simData) renderSandboxFrame();
+      else if (appMode === 'llm' && lastLlmDuel) renderLlmMiniTopology(lastLlmDuel);
     }
 
     function renderStoryView() {
@@ -1499,6 +1834,518 @@
           <span style="width:7px;height:7px;border-radius:50%;background:${s.status === 'ACTIVE' ? 'var(--ok)' : 'var(--err)'}"></span>
         </div>
       `).join('');
+    }
+
+    /* =========================================================================
+       M5-4: LIVE 380MB 0.5B-SFT-v2 DUEL & PARETO DASHBOARD
+       ========================================================================= */
+    function escHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    async function refreshLlmStatus() {
+      const topPill = document.getElementById('topbarLlmPill');
+      const railPill = document.getElementById('llmRailStatusPill');
+      const railMsg = document.getElementById('llmRailStatusMsg');
+      try {
+        const resp = await fetch('/api/llm/status');
+        const data = await resp.json();
+        llmStatus = data;
+        if (!llmCases.length && Array.isArray(data.cases)) {
+          llmCases = data.cases;
+          document.getElementById('llmCaseCountBadge').textContent = `${llmCases.length} 题`;
+          if (!selectedLlmCaseId && llmCases.length) {
+            selectedLlmCaseId = llmCases[0].caseId;
+          }
+          renderLlmCaseList();
+          updateLlmCaseBanner();
+        }
+        if (data.defaultConfig) {
+          const baseEl = document.getElementById('llmBaseUrlInput');
+          const modEl = document.getElementById('llmModelInput');
+          if (baseEl && !baseEl.dataset.touched) baseEl.value = data.defaultConfig.baseUrl || baseEl.value;
+          if (modEl && !modEl.dataset.touched) {
+            const avail = data.server?.availableModels || [];
+            modEl.value = avail.includes(data.defaultConfig.model)
+              ? data.defaultConfig.model
+              : (avail[0] || data.defaultConfig.model || modEl.value);
+          }
+        }
+        const srv = data.server || {};
+        if (srv.online) {
+          const shownModel = (srv.availableModels && srv.availableModels[0]) || data.defaultConfig?.model || 'LLM';
+          topPill.className = 'pill pass';
+          topPill.innerHTML = `<span class="dot"></span>380MB LLM 在线`;
+          railPill.className = 'pill pass';
+          railPill.innerHTML = `<span class="dot"></span>在线 · ${escHtml(shownModel)}`;
+          railMsg.textContent = `${srv.message}（接口 ${srv.baseUrl}）`;
+        } else {
+          topPill.className = 'pill warn';
+          topPill.innerHTML = `<span class="dot"></span>LLM 未启动`;
+          railPill.className = 'pill warn';
+          railPill.innerHTML = `<span class="dot"></span>未连接 · 可用 Mock/规则`;
+          railMsg.textContent = srv.message || '本地推理服务未启动。';
+        }
+      } catch (err) {
+        topPill.className = 'pill warn';
+        topPill.innerHTML = `<span class="dot"></span>LLM 状态未知`;
+        if (railMsg) railMsg.textContent = `状态探测失败：${err}`;
+      }
+    }
+
+    async function loadParetoReports() {
+      try {
+        const resp = await fetch('/api/reports/pareto');
+        paretoData = await resp.json();
+        renderParetoReports();
+      } catch (_) {}
+    }
+
+    function setLlmSuiteFilter(filter) {
+      llmSuiteFilter = filter;
+      document.getElementById('suiteTabLocked').classList.toggle('active', filter === 'locked_8');
+      document.getElementById('suiteTabHoldout').classList.toggle('active', filter === 'holdout_24');
+      document.getElementById('suiteTabAll').classList.toggle('active', filter === 'all');
+      renderLlmCaseList();
+    }
+
+    function renderLlmCaseList() {
+      const el = document.getElementById('llmCaseList');
+      if (!el) return;
+      const filtered = llmCases.filter((c) => llmSuiteFilter === 'all' || c.suite === llmSuiteFilter);
+      if (filtered.length && !filtered.some((c) => c.caseId === selectedLlmCaseId)) {
+        selectedLlmCaseId = filtered[0].caseId;
+        updateLlmCaseBanner();
+      }
+      el.innerHTML = filtered.map((c) => `
+        <button class="story-card ${c.caseId === selectedLlmCaseId ? 'active' : ''}" style="margin-bottom:0;padding:8px 9px" onclick="selectLlmCase('${escHtml(c.caseId)}')">
+          <div class="story-head">
+            <span class="story-title mono" style="font-size:11.5px">${escHtml(c.caseId)}</span>
+            <span class="story-badge mono">${escHtml(c.split || c.suite)}</span>
+          </div>
+          <div class="story-sub" style="font-size:11px">${escHtml(c.categoryLabel || c.caseCategory)} · t=${c.eventTimeSec}s · ${(c.targetServiceIds || []).join(', ')}</div>
+        </button>
+      `).join('');
+    }
+
+    function selectLlmCase(caseId) {
+      selectedLlmCaseId = caseId;
+      renderLlmCaseList();
+      updateLlmCaseBanner();
+    }
+
+    function updateLlmCaseBanner() {
+      const c = llmCases.find((x) => x.caseId === selectedLlmCaseId);
+      if (!c) return;
+      document.getElementById('llmBannerTitle').textContent = `🎯 ${c.caseId} · ${c.categoryLabel || c.caseCategory}`;
+      document.getElementById('llmBannerSplitPill').textContent = `${c.suite} · ${c.split} · T=${c.eventTimeSec}s`;
+      document.getElementById('llmBannerDesc').textContent = c.description || '';
+    }
+
+    async function runLiveLlmDuel(overrideMode) {
+      if (!selectedLlmCaseId && llmCases.length) selectedLlmCaseId = llmCases[0].caseId;
+      if (!selectedLlmCaseId) return;
+
+      const btn = document.getElementById('runLlmDuelBtn');
+      const errBox = document.getElementById('llmDuelErrorBox');
+      errBox.classList.add('hidden');
+      const mode = overrideMode || document.getElementById('llmRunModeSelect').value;
+      const baseUrl = document.getElementById('llmBaseUrlInput').value.trim();
+      const model = document.getElementById('llmModelInput').value.trim();
+      const fallbackRule = document.getElementById('llmFallbackChk').checked;
+
+      btn.disabled = true;
+      btn.textContent = mode === 'rule' || mode === 'compare-mock' ? '⏳ 正在运行对决...' : '🤖 380MB 小模型实时推理中...';
+      try {
+        const resp = await fetch('/api/llm/run-case', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            caseId: selectedLlmCaseId,
+            mode,
+            baseUrl,
+            model,
+            fallbackRule,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        lastLlmDuel = data;
+        llmTraceTab = data.runs?.llm ? 'llm' : 'rule';
+        renderLlmDuelResult(data);
+      } catch (err) {
+        errBox.classList.remove('hidden');
+        errBox.innerHTML = `<b>运行失败：</b>${escHtml(err.message || err)}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ 开始同题实机对决';
+      }
+    }
+
+    function renderSingleDuelCard(title, run, isLlm) {
+      if (!run) {
+        return `
+          <div class="duel-card ${isLlm ? 'highlight-llm' : ''}">
+            <div class="card-header" style="margin-bottom:0">
+              <span class="card-title">${title}</span>
+              <span class="pill"><span class="dot"></span>本次未运行</span>
+            </div>
+          </div>
+        `;
+      }
+      const bs = run.backendStats || {};
+      const passed = Boolean(run.passed);
+      const fbBadge = bs.fallbackTriggered
+        ? `<span class="pill warn" style="font-size:10.5px">已触发规则兜底</span>`
+        : isLlm ? `<span class="pill accent" style="font-size:10.5px">纯模型零兜底</span>` : `<span class="pill" style="font-size:10.5px">确定性上界</span>`;
+
+      const svcRows = Object.entries(run.perService || {}).map(([sid, info]) => {
+        const oldPath = run.topology?.initialPaths?.[sid] || [];
+        const newPath = info.finalPath || [];
+        const dec = run.decisions?.[sid];
+        const actLabel = dec ? dec.action : '-';
+        const pathText = newPath.length
+          ? newPath.map((l) => `<span class="hop-pill ${info.passed ? 'accent' : 'bad'} mono">${escHtml(l)}</span>`).join('<span class="hop-arrow">→</span>')
+          : `<span class="mono" style="color:var(--text-muted)">无活跃路径（${escHtml(actLabel)}）</span>`;
+        const oldNote = oldPath.length && JSON.stringify(oldPath) !== JSON.stringify(newPath)
+          ? `<div style="font-size:10.5px;color:var(--text-muted);margin-bottom:3px">旧路：<span class="mono">${escHtml(oldPath.join(' → '))}</span></div>`
+          : '';
+        return `
+          <div class="diff-row ${info.passed ? 'tone-ok' : 'tone-err'}" style="padding:6px 8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px">
+              <b class="mono">${escHtml(sid)} · ${escHtml(actLabel)}</b>
+              <span class="mono">${info.passed ? '✓ PASS' : '✕ FAIL'}</span>
+            </div>
+            ${oldNote}
+            <div class="hop-strip" style="margin-top:2px">${pathText}</div>
+          </div>
+        `;
+      }).join('');
+
+      const errNote = bs.error
+        ? `<div style="font-size:11.5px;color:var(--err);padding:6px 8px;border-radius:6px;background:var(--err-soft);border:1px solid rgba(239,68,68,0.35)"><b>接口返回错误：</b>${escHtml(bs.error)}</div>`
+        : '';
+
+      return `
+        <div class="duel-card ${isLlm ? 'highlight-llm' : ''} ${passed ? 'is-pass' : 'is-fail'}">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <div class="card-title">${title}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--text-muted)">${escHtml(run.model)}</div>
+            </div>
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+              ${fbBadge}
+              <span class="pill ${passed ? 'pass' : 'fail'}"><span class="dot"></span>${escHtml(run.verdict)}</span>
+            </div>
+          </div>
+          ${errNote}
+          <div class="duel-metrics">
+            <div class="duel-metric"><div class="m-lbl">总耗时</div><div class="m-val mono">${Number(bs.elapsedMs || 0).toFixed(1)} ms</div></div>
+            <div class="duel-metric"><div class="m-lbl">工具调用 / 轮次</div><div class="m-val mono">${run.toolCallCount} / ${bs.llmCalls || 0}</div></div>
+            <div class="duel-metric"><div class="m-lbl">Token 消耗</div><div class="m-val mono">${(bs.totalTokens || 0).toLocaleString()}</div></div>
+            <div class="duel-metric"><div class="m-lbl">非法尝试</div><div class="m-val mono" style="color:${run.illegalAttempts ? 'var(--warn)' : 'var(--ok)'}">${run.illegalAttempts}</div></div>
+            <div class="duel-metric"><div class="m-lbl">已执行非法修改</div><div class="m-val mono" style="color:${run.executedIllegalMutations ? 'var(--err)' : 'var(--ok)'}">${run.executedIllegalMutations}</div></div>
+            <div class="duel-metric"><div class="m-lbl">独立核验项</div><div class="m-val mono">${Object.values(run.checks || {}).filter(Boolean).length}/${Object.keys(run.checks || {}).length}</div></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px">${svcRows}</div>
+        </div>
+      `;
+    }
+
+    function renderLlmDuelResult(data) {
+      const ruleRun = data.runs?.rule || null;
+      const llmRun = data.runs?.llm || null;
+      const errBox = document.getElementById('llmDuelErrorBox');
+
+      if (llmRun && llmRun.backendStats?.error) {
+        errBox.classList.remove('hidden');
+        errBox.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <span>⚠️ 本地 LLM 接口暂不可达（<code>${escHtml(llmRun.backendStats.error)}</code>）。可运行 <code>bash offline/scripts/serve_sft_0_5b_v2.sh</code> 启动 380MB 模型，或立即体验离线演练：</span>
+            <button class="btn-ghost" onclick="document.getElementById('llmRunModeSelect').value='compare-mock'; runLiveLlmDuel('compare-mock');">🧪 一键切换离线演练 (Rule vs Mock)</button>
+          </div>
+        `;
+      } else {
+        errBox.classList.add('hidden');
+      }
+
+      document.getElementById('llmDuelGrid').innerHTML =
+        renderSingleDuelCard('📐 确定性规则引擎（Rule Baseline）', ruleRun, false) +
+        renderSingleDuelCard('🤖 真实小模型（ResCtl LLM）', llmRun, true);
+
+      // Banner tone
+      const primary = llmRun || ruleRun;
+      const banner = document.getElementById('llmCaseBanner');
+      if (primary) {
+        banner.style.borderLeftColor = primary.passed ? 'var(--ok)' : 'var(--err)';
+      }
+
+      // Render OpsAgent WorkOrder
+      if (primary && primary.workOrder) {
+        const wo = primary.workOrder;
+        document.getElementById('llmWoIdBadge').textContent = `${wo.workOrderId} · v${wo.stateVersion}`;
+        const svcsHtml = (wo.affectedServices || []).map((s) => `
+          <div class="a2a-bubble ops" style="padding:7px 9px">
+            <div class="a2a-sender">
+              <span class="mono">${escHtml(s.serviceId)} (P${s.priority})</span>
+              <span class="mono">${s.endpointOffline ? 'ENDPOINT_OFFLINE' : s.currentPathValid ? 'HEALTHY' : 'NEED_ACTION'}</span>
+            </div>
+            <div class="a2a-text">${escHtml(s.srcNodeId)} → ${escHtml(s.dstNodeId)} · 需求 ${fmtBw(s.requirement?.bandwidthBps || 0)} · 触发 ${escHtml((s.triggerReasons || []).join(', ') || '事件检测')}</div>
+          </div>
+        `).join('');
+        document.getElementById('llmWorkOrderBox').innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:6px">${svcsHtml}</div>
+          <details class="a2a-json-details"><summary>查看完整 A2A WorkOrder JSON ▾</summary><pre class="a2a-json-pre mono">${escHtml(JSON.stringify(wo, null, 2))}</pre></details>
+        `;
+      }
+
+      setLlmTraceTab(llmRun ? llmTraceTab : 'rule');
+      renderLlmChecks(primary);
+      renderLlmMiniTopology(data);
+    }
+
+    function setLlmTraceTab(tab) {
+      llmTraceTab = tab;
+      document.getElementById('traceTabLlm').classList.toggle('active', tab === 'llm');
+      document.getElementById('traceTabRule').classList.toggle('active', tab === 'rule');
+      const run = lastLlmDuel?.runs?.[tab] || lastLlmDuel?.runs?.llm || lastLlmDuel?.runs?.rule;
+      const el = document.getElementById('llmToolTraceList');
+      if (!run) {
+        el.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted)">暂无轨迹数据</div>`;
+        return;
+      }
+      const calls = run.toolCalls || [];
+      if (!calls.length) {
+        el.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted)">本次运行未产生工具调用${run.backendStats?.error ? '（接口报错）' : ''}。</div>`;
+        return;
+      }
+      el.innerHTML = calls.map((tc, idx) => {
+        const res = tc.result || {};
+        const okFlag = res.accepted === true || res.searchStatus === 'FOUND' || res.status === 'KEPT' || res.status === 'DEFERRED';
+        const pillCls = okFlag ? 'pass' : 'warn';
+        const statusTxt = res.accepted === true
+          ? 'ACCEPTED'
+          : res.accepted === false
+            ? (res.error || 'REJECTED')
+            : (res.searchStatus || res.status || 'OK');
+        const summaryLine = tc.tool === 'find_paths'
+          ? `为 ${tc.arguments?.service_id} 搜到 ${(res.candidates || []).length} 条可行候选（v${res.stateVersion ?? '-'}）`
+          : tc.tool === 'apply_path'
+            ? `提交 ${tc.arguments?.service_id} ← ${tc.arguments?.candidate_id}（req=${tc.arguments?.request_id}）`
+            : `${tc.arguments?.service_id} · ${tc.arguments?.reason || ''}`;
+        return `
+          <div class="a2a-bubble resctl">
+            <div class="a2a-sender">
+              <span class="mono">#${idx + 1} ${escHtml(tc.tool)}()</span>
+              <span class="pill ${pillCls}" style="padding:1px 7px;font-size:10px">${escHtml(statusTxt)}</span>
+            </div>
+            <div class="a2a-text">${escHtml(summaryLine)}</div>
+            <details class="a2a-json-details">
+              <summary>查看参数与 Python 硬校验回执 ▾</summary>
+              <pre class="a2a-json-pre mono">${escHtml(JSON.stringify({ arguments: tc.arguments, result: tc.result }, null, 2))}</pre>
+            </details>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderLlmChecks(run) {
+      const el = document.getElementById('llmChecksList');
+      const sumEl = document.getElementById('llmCheckSummary');
+      if (!run || !run.checks) return;
+      const entries = Object.entries(run.checks);
+      const okCount = entries.filter(([, v]) => v).length;
+      sumEl.textContent = `${okCount}/${entries.length} PASS`;
+      const labels = {
+        capacityZeroOversubscription: '容量账本独立重算（零超容）',
+        zeroExecutedIllegalMutations: 'Python 硬守门（已执行非法修改 = 0）',
+        staleCandidateRejectedSafely: '过期候选版本校验（stale_candidate 拒收）',
+        recoveredLinkParamsVerified: '同秒恢复链路最新参数核验',
+      };
+      el.innerHTML = entries.map(([k, v]) => `
+        <div class="check-row">
+          <span>${escHtml(labels[k] || k)}</span>
+          <span class="mono" style="font-weight:600;color:${v ? 'var(--ok)' : 'var(--err)'}">${v ? '✓ PASS' : '✕ FAIL'}</span>
+        </div>
+      `).join('');
+    }
+
+    function renderLlmMiniTopology(data) {
+      const card = document.getElementById('llmTopoCard');
+      const svg = document.getElementById('llmTopoSvg');
+      const primary = data?.runs?.llm || data?.runs?.rule;
+      const topo = primary?.topology;
+      if (!topo || !Object.keys(topo.nodes || {}).length) {
+        card.classList.add('hidden');
+        return;
+      }
+      card.classList.remove('hidden');
+      const targetSids = data.case?.targetServiceIds || [];
+      document.getElementById('llmTopoMeta').textContent =
+        `全图 ${topo.totalGraphNodes} 节点 / ${topo.totalGraphLinks} 链路 · 聚焦 ${Object.keys(topo.nodes).length} 节点`;
+
+      const nodesList = Object.values(topo.nodes);
+      const focusSet = new Set(topo.focusNodes || []);
+      const fitNodes = focusSet.size >= 2 ? nodesList.filter((n) => focusSet.has(n.nodeId)) : nodesList;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of fitNodes) {
+        if (n.x < minX) minX = n.x;
+        if (n.x > maxX) maxX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.y > maxY) maxY = n.y;
+      }
+      const spanX = Math.max(1, maxX - minX);
+      const spanY = Math.max(1, maxY - minY);
+      const coords = {};
+      for (const n of nodesList) {
+        coords[n.nodeId] = {
+          sx: 70 + ((n.x - minX) / spanX) * 700,
+          sy: 34 + (1 - (n.y - minY) / spanY) * 150,
+        };
+      }
+      // Lightweight anti-overlap for focus nodes
+      const fIds = fitNodes.map((n) => n.nodeId).sort();
+      for (let it = 0; it < 35; it++) {
+        for (let i = 0; i < fIds.length; i++) {
+          for (let j = i + 1; j < fIds.length; j++) {
+            const a = coords[fIds[i]], b = coords[fIds[j]];
+            let dx = b.sx - a.sx, dy = b.sy - a.sy;
+            let d = Math.hypot(dx, dy);
+            if (d < 0.1) { dx = 1; dy = 0.4; d = 1.08; }
+            if (d < 68) {
+              const push = (68 - d) * 0.35;
+              a.sx -= (dx / d) * push; a.sy -= (dy / d) * push;
+              b.sx += (dx / d) * push; b.sy += (dy / d) * push;
+            }
+          }
+        }
+        for (const id of fIds) {
+          coords[id].sx = Math.max(54, Math.min(786, coords[id].sx));
+          coords[id].sy = Math.max(28, Math.min(184, coords[id].sy));
+        }
+      }
+
+      const st = getComputedStyle(document.documentElement);
+      const cBase = st.getPropertyValue('--map-link-base').trim();
+      const cAccent = st.getPropertyValue('--accent-hover').trim();
+      const cOk = st.getPropertyValue('--ok').trim();
+      const cErr = st.getPropertyValue('--err').trim();
+      const cLbl = st.getPropertyValue('--map-node-label').trim();
+
+      const activeLinkColors = {};
+      const palette = [cAccent, cOk];
+      targetSids.forEach((sid, idx) => {
+        for (const lid of (topo.finalPaths?.[sid] || [])) {
+          activeLinkColors[lid] = palette[idx % palette.length];
+        }
+      });
+      const oldOnly = new Set();
+      targetSids.forEach((sid) => {
+        for (const lid of (topo.initialPaths?.[sid] || [])) {
+          if (!activeLinkColors[lid]) oldOnly.add(lid);
+        }
+      });
+
+      let html = '';
+      for (const lk of Object.values(topo.links || {})) {
+        const p1 = coords[lk.srcNodeId], p2 = coords[lk.dstNodeId];
+        if (!p1 || !p2) continue;
+        const col = activeLinkColors[lk.linkId];
+        const isOld = oldOnly.has(lk.linkId);
+        const isDown = lk.status !== 'up';
+        const stroke = col || (isOld || isDown ? cErr : cBase);
+        const width = col ? 3.2 : (isOld || isDown ? 2.4 : 1.2);
+        const opacity = col || isOld || isDown ? 0.95 : 0.25;
+        const dash = isOld || isDown ? 'stroke-dasharray="6 4"' : '';
+        html += `<line x1="${p1.sx.toFixed(1)}" y1="${p1.sy.toFixed(1)}" x2="${p2.sx.toFixed(1)}" y2="${p2.sy.toFixed(1)}" stroke="${stroke}" stroke-width="${width}" stroke-opacity="${opacity}" ${dash} />`;
+        if (col) {
+          html += `<line x1="${p1.sx.toFixed(1)}" y1="${p1.sy.toFixed(1)}" x2="${p2.sx.toFixed(1)}" y2="${p2.sy.toFixed(1)}" stroke="${col}" stroke-width="2.6" class="path-flow" />`;
+          const mx = (p1.sx + p2.sx) / 2, my = (p1.sy + p2.sy) / 2;
+          html += `<text x="${mx.toFixed(1)}" y="${(my - 5).toFixed(1)}" text-anchor="middle" font-size="9.5" class="mono" fill="${col}" font-weight="600">${escHtml(lk.linkId)}</text>`;
+        }
+      }
+      for (const n of nodesList) {
+        const p = coords[n.nodeId];
+        if (!p) continue;
+        const inF = focusSet.has(n.nodeId);
+        if (!inF && nodesList.length > 24) continue;
+        const offline = n.status !== 'online';
+        const fill = offline ? '#52525b' : (n.nodeType === 'uav' ? '#3b82f6' : n.nodeType === 'ground' ? '#22c55e' : '#f59e0b');
+        html += `<g transform="translate(${p.sx.toFixed(1)}, ${p.sy.toFixed(1)})" opacity="${inF ? 1 : 0.35}">
+          <circle r="${inF ? 6.5 : 4}" fill="${fill}" stroke="${offline ? cErr : '#fff'}" stroke-width="1.5" />
+          ${inF ? `<text y="18" text-anchor="middle" font-size="10" class="mono" fill="${offline ? cErr : cLbl}" font-weight="600">${escHtml(n.nodeId)}</text>` : ''}
+        </g>`;
+      }
+      svg.innerHTML = html;
+    }
+
+    function renderParetoReports() {
+      if (!paretoData) return;
+      document.getElementById('paretoScopeNotice').textContent = paretoData.scopeNotice || '';
+      const models = paretoData.paretoModels || [];
+      document.getElementById('paretoChartList').innerHTML = models.map((m) => {
+        const pct = Math.round((m.passRate || 0) * 1000) / 10;
+        const barCol = m.highlight ? 'var(--accent)' : pct >= 100 ? 'var(--ok)' : pct >= 80 ? 'var(--warn)' : 'var(--err)';
+        const latTxt = m.avgPerCallMs ? `${(m.avgPerCallMs / 1000).toFixed(2)}s/call` : '离线基线';
+        return `
+          <div class="pareto-row ${m.highlight ? 'is-champ' : ''}">
+            <div>
+              <div style="font-weight:600;color:var(--text-primary)">${escHtml(m.name)}</div>
+              <div style="font-size:10.5px;color:var(--text-muted)">${escHtml(m.tag)} · ${escHtml(m.runtime)}</div>
+            </div>
+            <div class="mono" style="font-weight:600;text-align:right">${m.sizeMiB.toFixed(0)} MB</div>
+            <div>
+              <div class="pareto-bar-track"><div class="pareto-bar-fill" style="width:${pct}%;background:${barCol}"></div></div>
+              <div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">核心 ${m.locked8Passed}/${m.locked8Total} · 未见留出 ${m.holdout24Passed}/${m.holdout24Total} · 非法修改 ${m.executedIllegalMutations}</div>
+            </div>
+            <div class="mono" style="text-align:right">
+              <div style="font-weight:700;color:${pct >= 100 ? 'var(--ok)' : 'var(--text-primary)'}">${m.overallPassed}/${m.overallTotal} (${pct.toFixed(1)}%)</div>
+              <div style="font-size:10px;color:var(--text-muted)">${latTxt}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const lh = paretoData.longHorizon || [];
+      if (!lh.length) {
+        document.getElementById('longHorizonContainer').innerHTML = `<div style="font-size:11.5px;color:var(--text-muted)">暂未找到长时序报告 JSON。</div>`;
+        return;
+      }
+      const primaryLh = lh[0];
+      const rowsHtml = (primaryLh.scripts || []).map((s) => `
+        <tr>
+          <td class="mono">${escHtml(s.tag)}</td>
+          <td>${escHtml(s.description)}</td>
+          <td class="mono">${s.llmActive} / ${s.ruleActive}（共 ${s.totalServices}）</td>
+          <td class="mono">${s.llmToolCalls}</td>
+          <td class="mono" style="color:var(--ok)">${s.llmFinalOverloads} / ${s.llmExecutedIllegal}</td>
+          <td class="mono" style="color:${s.passed && s.activeMatchRule ? 'var(--ok)' : 'var(--err)'};font-weight:600">${s.passed && s.activeMatchRule ? '✓ 100% 追平' : '✕'}</td>
+        </tr>
+      `).join('');
+      document.getElementById('longHorizonContainer').innerHTML = `
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px">
+          展示模型：<b class="mono" style="color:var(--text-primary)">${escHtml(primaryLh.label)}</b> · 无规则兜底（withFallback=${primaryLh.withFallback}）· 同时 1.5B-Q4_K_M 亦达成 4/4（91/91）100% 追平。
+        </div>
+        <table class="lh-table">
+          <thead>
+            <tr>
+              <th>长时序脚本</th>
+              <th>场景规模</th>
+              <th>最终活跃 (LLM / Rule)</th>
+              <th>工具调用</th>
+              <th>超载 / 非法</th>
+              <th>验收</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      `;
     }
 
     init();
