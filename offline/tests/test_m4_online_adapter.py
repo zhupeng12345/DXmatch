@@ -633,7 +633,16 @@ class TestM4OnlineAdapter(unittest.TestCase):
         self.addCleanup(server.shutdown)
         remote = RemoteOpsAgent(f"http://127.0.0.1:{server.server_port}")
         order = dict(work_order_id="trial", time_sec=180, events=[], target_service_ids=["TSV0002"])
-        self.assertEqual(remote.diagnose(ctrl, **order).to_dict(), runner.ops_agent.diagnose(ctrl, **order).to_dict())
+        with remote.http.open(f"http://127.0.0.1:{server.server_port}/contract") as response:
+            contract = json.load(response)
+        self.assertEqual(contract["contractVersion"], "b03.ops.v1")
+        self.assertEqual(contract["diagnosePath"], "/diagnose")
+
+        local = runner.ops_agent.diagnose(ctrl, **order).to_dict()
+        remote_order = remote.diagnose(ctrl, **order).to_dict()
+        assessments = [item.pop("teammateRouteAssessment") for item in remote_order["affectedServices"]]
+        self.assertEqual(remote_order, local)
+        self.assertTrue(all(item["engine"] == "teammate.qos_route" for item in assessments))
 
     def test_rx_confirmation_and_cooldown_preserve_an_active_path(self) -> None:
         state = _MockOfficialSimulatorState(self.project_root)

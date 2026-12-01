@@ -12,6 +12,7 @@ from .capacity import CapacityController
 from .data_loader import Link, LinkParams, Node, Position, QoSRequirement, ScriptEvent, Service
 from .graph import NetworkGraph
 from .qos import evaluate_path
+from .teammate_ops import TeammateOpsAgent
 
 
 class RemoteOpsAgent(OpsAgent):
@@ -47,7 +48,7 @@ class RemoteOpsAgent(OpsAgent):
             return A2AWorkOrder(**json.load(response))
 
 
-def diagnose_snapshot(body):
+def diagnose_snapshot(body, ops_agent=None):
     nodes = {item["node_id"]: Node(**(item | {"position": Position(**item["position"])})) for item in body["nodes"]}
     links = {item["link_id"]: Link(**(item | {"params": LinkParams(**item["params"])})) for item in body["links"]}
     services = {
@@ -68,7 +69,7 @@ def diagnose_snapshot(body):
             ctrl.active_nodes[sid] = evaluation.node_ids
             if not evaluation.structural_errors:
                 ctrl.ledger.reserve_observed_path(service, evaluation.link_ids, evaluation.node_ids)
-    return OpsAgent().diagnose(
+    return (ops_agent or TeammateOpsAgent()).diagnose(
         ctrl, work_order_id=body["work_order_id"], time_sec=body["time_sec"],
         events=[ScriptEvent(**item) for item in body["events"]],
         target_service_ids=body["targets"], newly_added_ids=set(body["new"]),
@@ -80,8 +81,29 @@ class OpsRequestHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.send_response(204)
             self.end_headers()
+        elif self.path == "/contract":
+            self._send_json({
+                "service": "ops-agent",
+                "contractVersion": "b03.ops.v1",
+                "diagnosePath": "/diagnose",
+                "snapshotFields": [
+                    "scenario", "nodes", "links", "services", "paths", "capacity_mode",
+                    "priority_policy", "bandwidth_headroom", "state_version", "work_order_id",
+                    "time_sec", "events", "targets", "new",
+                ],
+                "response": "A2AWorkOrder",
+                "extensionField": "affected_services[].teammateRouteAssessment",
+            })
         else:
             self.send_error(404)
+
+    def _send_json(self, payload):
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_POST(self) -> None:
         if self.path != "/diagnose":
@@ -96,12 +118,7 @@ class OpsRequestHandler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError) as exc:
             self.send_error(400, type(exc).__name__)
             return
-        raw = json.dumps(asdict(order), ensure_ascii=False).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send_json(asdict(order))
 
 
 if __name__ == "__main__":
