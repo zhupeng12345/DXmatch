@@ -141,7 +141,7 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765 \
 
 ---
 
-## 五、团队 Git 协作约定（你改 `main`，队友改分支）
+## 五、团队 Git 协作约定（`main`是主分支，存放母文件，等待分支上传新改动。队友改分支，然后要合并到mai的时候，去请求合并，记得每次main更新之后，要拉取最新的main到本地，和自己的已有改动合并，就是相当于在最新的版本上继续开发自己的部分。不要直接改动main）
 
 - **`main` 分支**：由队长维护，只合入通过完整回归测试的更新。
 - **队友开发**：每人从最新 `main` 切自己的功能分支（如 `feat/online-adapter`、`feat/web-llm-demo`、`feat/long-horizon-eval`、`docs/report`），开发完后通过 Pull Request 或队长合并回 `main`。
