@@ -16,9 +16,9 @@
 
 2026-12-01 版参赛代码包已从 `30e1492` 重建，包含 `e25b467` 的换路修复。两张镜像已从包中加载并验证启动，0.5B 权重与现有模型服务包一致，隔离网关调用已通过。包内默认按方向计带宽、测试业务优先、余量 3%，接收质量主动换路开关关闭，采用真机故障短测的配置。
 
-2026-12-01 又完成队友 Ops Agent 接入验证。旧 Ops 对照为 6 张工单、18 次模型调用，新版压缩工单扩展为 12 张工单、36 次模型调用，补充逐业务 QoS 路由和容量可行性诊断。3 次路径提交均被确认生效，兜底、非法尝试和非法变更均为 0。一次较长诊断触发过 4096-token 上下文限制，已缩短诊断字段并复跑通过。对照指标、镜像回滚标签和接口契约见 [Ops Agent 接入报告](offline/reports/b03_ops_agent_integration_20261201.md) 与 [接口说明](offline/docs/ops_agent_integration.md)。
+2026-12-01 的 Ops Agent 接入已通过 [PR #1](https://github.com/zhupeng12345/DXmatch/pull/1) 合并到共享 `main`。Enz-B、lllxinyu 的 `qos_route` 已接入 A2A 工单诊断；旧 Ops 对照为 6 张工单、18 次模型调用，新版压缩工单扩展为 12 张工单、36 次模型调用，补充逐业务 QoS 路由和容量可行性诊断。3 次路径提交均被确认生效，兜底、非法尝试和非法变更均为 0。一次较长诊断触发过 4096-token 上下文限制，已缩短诊断字段并复跑通过。对照指标、镜像回滚标签和接口契约见 [Ops Agent 接入报告](offline/reports/b03_ops_agent_integration_20261201.md) 与 [接口说明](offline/docs/ops_agent_integration.md)。
 
-本轮接入短测覆盖 `script-01` 第 180、213 秒事件，运行约 240 秒，不是完整 1800 秒基线，也未运行七项评分。TSV0008 两组均未达标；替换后的 Ops 提供了更细的容量诊断，但接收质量没有显示改善。正式评分和完整长跑仍待执行。
+接入验收为约 240 秒短测，覆盖 `script-01` 第 180、213 秒事件，不是完整 1800 秒基线，也未运行七项评分。TSV0008 两组均未达标；替换后的 Ops 提供了更细的容量诊断，但接收质量没有显示改善。Ops 接入代码、接口说明和测试现已在 `main`，队友可从最新 `main` 创建各自分支并开始独立开发；完整长跑和正式评分仍待执行。
 
 新版 `script-01` 真机基线已跑满 **1800 秒**。实例 `20261201-120419` 由仿真器自然分配 40 条初始路径，执行 8 个脚本事件并自然结束。控制器自主换路 2 次，两次均确认生效。接收端累计实收约 425 万包。本地评估七项均有效，客观参考分为 **66.354756**，发布状态仍为 `publishable=false`，唯一阻塞项是 Q13 完成契约未确认。
 
@@ -147,8 +147,8 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765 \
 
 ## 五、团队 Git 协作约定（分支开发，通过 PR 合并）
 
-- **`main` 分支**：共享母版，只通过 Pull Request 合并已验收改动。不要直接提交到 `main`。
-- **Enz-B、lllxinyu**：负责运维智能体，后续分别从最新 `main` 建立 `feat/ops-agent-enz-b`、`feat/ops-agent-lllxinyu`。在线接口按 [Ops Agent A2A 契约](offline/docs/ops_agent_integration.md)，适配器和测试见 `offline/b03_offline/teammate_ops.py` 与 `offline/tests/test_teammate_ops.py`。
+- **`main` 分支**：共享母版，Ops Agent 接入已随 PR #1 合并。后续改动通过 Pull Request 合并，不要直接提交到 `main`。
+- **Enz-B、lllxinyu**：负责后续运维智能体开发，分别从最新 `main` 建立 `feat/ops-agent-enz-b`、`feat/ops-agent-lllxinyu`。在线接口按 [Ops Agent A2A 契约](offline/docs/ops_agent_integration.md)，当前适配器和测试见 `offline/b03_offline/teammate_ops.py` 与 `offline/tests/test_teammate_ops.py`。
 - **Vivian8999**：负责资源调度智能体，建议使用 `feat/resctl-agent-vivian8999`；容量账本与候选应用的改动和 Vivian 的分支协同，避免并行改同一文件。保持 Ops 的 `A2AWorkOrder` 兼容，覆盖候选硬校验、`stateVersion`、`requestId` 幂等、方向容量及路径生效确认。
 - **协作流程**：每人从最新 `main` 创建自己的分支，提交并推送后发 PR。PR 写明改动模块、接口影响、测试命令和运行证据。接口调整先更新契约并配集成测试；避免多人直接共改同一文件。
 - **三条红线**：
