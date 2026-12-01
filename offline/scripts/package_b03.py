@@ -51,6 +51,9 @@ def package_agents(args):
         (runtime / "volumes" / "output").mkdir(parents=True)
         for directory in ("b03_offline", "scripts", "tests", "cases", "web", "deploy"):
             shutil.copytree(OFFLINE / directory, source / directory, ignore=shutil.ignore_patterns("__pycache__"))
+        teammate_runtime = source / "teammate" / "运维agent"
+        teammate_runtime.mkdir(parents=True)
+        shutil.copyfile(OFFLINE / "teammate" / "运维agent" / "qos_route.py", teammate_runtime / "qos_route.py")
         shutil.copyfile(OFFLINE / "README.md", source / "README.md")
         save_images(images, args.team.lower(), ("ops-agent", "resctl-agent"))
         stage_compose(runtime, "agents", {
