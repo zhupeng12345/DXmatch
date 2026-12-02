@@ -15,14 +15,17 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
+from threading import Lock
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -90,6 +93,7 @@ class OfficialSimulatorClient:
         timeout_sec: float = 6.0,
         max_retries: int = 3,
         retry_backoff_sec: float = 0.5,
+        path_submit_timeout_sec: float | None = None,
     ) -> None:
         cleaned = base_url.rstrip("/")
         if cleaned.endswith("/api/open/v1"):
@@ -99,10 +103,12 @@ class OfficialSimulatorClient:
         self.open_token = open_token
         self.default_agent_id = default_agent_id[:64]
         self.timeout_sec = float(timeout_sec)
+        self.path_submit_timeout_sec = path_submit_timeout_sec
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.05, float(retry_backoff_sec))
 
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._request_lock = Lock()
 
         self._req_seq = 0
         self.api_call_count = 0
@@ -111,8 +117,9 @@ class OfficialSimulatorClient:
         self.call_log: list[dict[str, Any]] = []
 
     def next_request_id(self, agent_id: str | None = None) -> str:
-        self._req_seq += 1
-        return _make_request_id(agent_id or self.default_agent_id, self._req_seq)
+        with self._request_lock:
+            self._req_seq += 1
+            return _make_request_id(agent_id or self.default_agent_id, self._req_seq)
 
     def _request(
         self,
@@ -124,6 +131,7 @@ class OfficialSimulatorClient:
         agent_id: str | None = None,
         correlation_id: str | None = None,
         retry_codes: tuple[int, ...] = (),
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.api_prefix}{path}"
         if params:
@@ -136,6 +144,7 @@ class OfficialSimulatorClient:
             str(body.get("requestId")) if isinstance(body, dict) and body.get("requestId") else self.next_request_id(aid)
         )
         raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        timeout_sec = self.timeout_sec if timeout_sec is None else timeout_sec
 
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -149,26 +158,30 @@ class OfficialSimulatorClient:
                 headers["Content-Type"] = "application/json"
             if attempt > 0:
                 headers["X-Retry-Of"] = retry_tag[:64]
-                self.retry_count += 1
 
             req = urllib.request.Request(url, data=raw_body, headers=headers, method=method.upper())
+            with self._request_lock:
+                self.api_call_count += 1
+                self.retry_count += int(attempt > 0)
             t0 = time.perf_counter()
-            self.api_call_count += 1
             http_error: urllib.error.HTTPError | None = None
             err_text = ""
             try:
-                host = urllib.parse.urlparse(url).hostname or ""
+                host = (urllib.parse.urlparse(url).hostname or "").lower()
                 is_private = (
-                    host in {"localhost", "127.0.0.1", "::1"}
+                    host in {"localhost", "127.0.0.1", "::1", "host.containers.internal", "host.docker.internal"}
                     or host.startswith("127.")
                     or host.startswith("10.")
                     or host.startswith("192.168.")
                     or any(host.startswith(f"172.{i}.") for i in range(16, 32))
+                    or host.endswith(".internal")
+                    or host.endswith(".local")
+                    or (bool(host) and "." not in host and ":" not in host)
                 )
                 ctx_resp = (
-                    self._opener.open(req, timeout=self.timeout_sec)
+                    self._opener.open(req, timeout=timeout_sec)
                     if is_private
-                    else urllib.request.urlopen(req, timeout=self.timeout_sec)
+                    else urllib.request.urlopen(req, timeout=timeout_sec)
                 )
                 with ctx_resp as resp:
                     status_code = getattr(resp, "status", 200)
@@ -183,7 +196,7 @@ class OfficialSimulatorClient:
                     payload = json.loads(response_text)
                 except json.JSONDecodeError:
                     payload = {}
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 self.call_log.append(
                     {
@@ -230,7 +243,8 @@ class OfficialSimulatorClient:
                 return payload
 
             if code == 1005 or status_code == 429:
-                self.rate_limit_hits += 1
+                with self._request_lock:
+                    self.rate_limit_hits += 1
             message = str(payload.get("msg") or err_text)
             last_exc = SimulatorAPIError(
                 f"仿真接口 {method} {path} 返回 HTTP {status_code} / code={code}: {message}",
@@ -330,6 +344,7 @@ class OfficialSimulatorClient:
             body=body,
             agent_id=agent_id,
             correlation_id=req_id,
+            timeout_sec=self.path_submit_timeout_sec,
         )["data"]
 
     def poll_events(
@@ -503,6 +518,9 @@ class OnlineRunnerConfig:
     rx_confirmation_windows: int = 2
     rx_reroute_cooldown_sec: float = 20
     max_work_orders_per_tick: int | None = None
+    prioritize_topology_events: bool = False
+    poll_events_during_confirmation: bool = False
+    parallel_service_details: bool = False
 
     def __post_init__(self) -> None:
         if self.chunk_size not in (1, 2):
@@ -552,8 +570,10 @@ class OnlineClosedLoopRunner:
         self._rx_windows: dict[str, tuple[tuple[str, ...], int]] = {}
         self._last_reroute_at: dict[str, float] = {}
         self._pending_services: set[str] = set()
+        self._pending_topology_events: dict[str, list[ScriptEvent]] = {}
         self._pending_rx: dict[str, list[str]] = {}
         self._pending_path: dict[str, Any] | None = None
+        self._buffered_events: list[dict[str, Any]] = []
         self._snapshot_required = False
 
     def sync_snapshot(self) -> CapacityController:
@@ -573,24 +593,20 @@ class OnlineClosedLoopRunner:
 
         services_map: dict[str, Service] = {}
         initial_paths: dict[str, tuple[str, ...]] = {}
-        service_status: dict[str, str] = {}
         service_actuals: dict[str, dict[str, Any]] = {}
 
-        for s_item in services_raw:
-            sid = str(s_item["serviceId"])
-            status = str(s_item.get("status") or "running")
-            service_status[sid] = status
-            if status in {"stopped", "finished"}:
+        service_status = {str(item["serviceId"]): str(item.get("status") or "running") for item in services_raw}
+        active_ids = [sid for sid, status in service_status.items() if status not in {"stopped", "finished"}]
+        if self.config.parallel_service_details and len(active_ids) > 1:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                details = list(executor.map(self._read_service_detail, active_ids))
+        else:
+            details = map(self._read_service_detail, active_ids)
+        for sid, detail in zip(active_ids, details, strict=True):
+            if detail is None:
+                service_status[sid] = "finished"
                 continue
-            try:
-                detail = self.client.get_service_detail(sid, agent_id=self.ops_agent.agent_id)
-            except SimulatorAPIError as exc:
-                if exc.code == 1003 or exc.http_status == 404:
-                    # 短生命周期业务可能在列表和详情请求之间结束。
-                    service_status[sid] = "finished"
-                    continue
-                raise
-            status = str(detail.get("status") or status)
+            status = str(detail.get("status") or service_status[sid])
             service_status[sid] = status
             if status in {"stopped", "finished"}:
                 continue
@@ -633,6 +649,15 @@ class OnlineClosedLoopRunner:
         self.controller = ctrl
         self._snapshot_required = False
         return ctrl
+
+    def _read_service_detail(self, service_id: str) -> dict[str, Any] | None:
+        try:
+            return self.client.get_service_detail(service_id, agent_id=self.ops_agent.agent_id)
+        except SimulatorAPIError as exc:
+            if exc.code == 1003 or exc.http_status == 404:
+                # A service may finish between listing and fetching its details.
+                return None
+            raise
 
     def _convert_online_events(self, raw_events: Sequence[dict[str, Any]]) -> list[ScriptEvent]:
         converted: list[ScriptEvent] = []
@@ -820,6 +845,9 @@ class OnlineClosedLoopRunner:
         try:
             path = self.client.get_service_path(sid, agent_id=self.resctl_agent.agent_id)
         except SimulatorAPIError as exc:
+            if exc.code is None and exc.http_status is None:
+                # The simulator accepted the mutation. Keep polling its receipt after a transport failure.
+                return {"status": "pending", "code": None, "error": str(exc)}
             if exc.code in SIMULATION_WAIT_CODES or exc.code == PATH_ADJUSTING_CODE:
                 return {"status": "pending", "code": exc.code}
             if exc.code == 1003 or (exc.code is None and exc.http_status == 404):
@@ -864,7 +892,19 @@ class OnlineClosedLoopRunner:
     def run_once(self, *, tick_idx: int, is_initial_tick: bool = False) -> dict[str, Any]:
         """执行单轮「事件轮询 → 快照同步 → 双智能体决策 → 路径下发」。"""
         record = {"tick": tick_idx, "eventsCount": 0, "acted": False, "submissions": []}
+        polled_events = False
         if self._pending_path is not None:
+            if self.config.poll_events_during_confirmation:
+                try:
+                    response = self._poll_events()
+                except SimulatorAPIError as exc:
+                    record["eventPollError"] = str(exc)
+                else:
+                    events = response.get("events") or []
+                    self._buffered_events.extend(events)
+                    self.since_ts_us = max(self.since_ts_us, int(response.get("nextSinceTsUs") or 0))
+                    record["bufferedEventIds"] = [event.get("eventId") for event in events]
+                    polled_events = True
             submission = self._pending_path
             confirmation = self._confirm_path(submission)
             submission["confirmation"] = confirmation
@@ -877,12 +917,8 @@ class OnlineClosedLoopRunner:
             self._pending_path = None
 
         try:
-            poll_resp = self.client.poll_events(
-                since_ts_us=self.since_ts_us,
-                limit=100,
-                agent_id=self.ops_agent.agent_id,
-            )
-            raw_events = list(poll_resp.get("events") or [])
+            poll_resp = {} if polled_events else self._poll_events()
+            raw_events = self._buffered_events + list(poll_resp.get("events") or [])
             next_cursor = int(poll_resp.get("nextSinceTsUs") or self.since_ts_us)
             is_initial_tick = is_initial_tick or self.controller is None
             check_rx = self.config.enable_rx_trigger and (
@@ -906,6 +942,7 @@ class OnlineClosedLoopRunner:
         assert ctrl is not None
         record["eventsCount"] = len(raw_events)
         self.since_ts_us = max(self.since_ts_us, next_cursor)
+        self._buffered_events.clear()
         target_sids, newly_added, rx_degraded = self._select_target_services(
             ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
         )
@@ -915,16 +952,33 @@ class OnlineClosedLoopRunner:
             self._pending_rx.clear()
         self._pending_rx.update(rx_degraded)
 
-        target_sids = sorted(
-            (self._pending_services | set(target_sids)).intersection(ctrl.services),
-            key=lambda sid: service_priority_key(ctrl.services[sid], ctrl.priority_policy),
-        )
+        target_ids = (self._pending_services | set(target_sids)).intersection(ctrl.services)
         self._pending_services.clear()
 
-        if not target_sids:
+        if not target_ids:
+            self._pending_topology_events.clear()
             return record
 
         script_events = self._convert_online_events(raw_events)
+        if self.config.prioritize_topology_events:
+            topology_events = [
+                event for event in script_events
+                if event.event_type in {"link_state_changed", "node_state_changed"}
+            ]
+            for sid in target_ids:
+                events = self._pending_topology_events.get(sid, []) + topology_events
+                relevant = self._work_order_events(events, ctrl, [sid])
+                if relevant:
+                    self._pending_topology_events[sid] = relevant
+                else:
+                    self._pending_topology_events.pop(sid, None)
+        target_sids = sorted(
+            target_ids,
+            key=lambda sid: (
+                sid not in self._pending_topology_events,
+                service_priority_key(ctrl.services[sid], ctrl.priority_policy),
+            ),
+        )
         time_sec = script_events[-1].time if script_events else 0
         pending = deque(target_sids)
         work_orders: list[dict[str, Any]] = []
@@ -939,11 +993,19 @@ class OnlineClosedLoopRunner:
             if not chunk:
                 continue
             wo_id = f"online-tick-{tick_idx:04d}-{len(work_orders) + 1:03d}"
+            related_events = script_events
+            if self._pending_topology_events:
+                by_index = {event.index: event for event in script_events}
+                for sid in chunk:
+                    for event in self._pending_topology_events.get(sid, ()):
+                        by_index[event.index] = event
+                related_events = sorted(by_index.values(), key=lambda event: event.index)
+            work_order_events = self._work_order_events(related_events, ctrl, chunk)
             work_order = self.ops_agent.diagnose(
                 ctrl,
                 work_order_id=wo_id,
-                time_sec=time_sec,
-                events=self._work_order_events(script_events, ctrl, chunk),
+                time_sec=max(time_sec, max((event.time for event in work_order_events), default=0)),
+                events=work_order_events,
                 target_service_ids=chunk,
                 newly_added_ids=newly_added,
             )
@@ -1011,6 +1073,9 @@ class OnlineClosedLoopRunner:
                 break
 
         self._pending_services.update(pending)
+        self._pending_topology_events = {
+            sid: events for sid, events in self._pending_topology_events.items() if sid in self._pending_services
+        }
         tick_record = {
             **record,
             "eventIds": [e.get("eventId") for e in raw_events],
@@ -1027,6 +1092,11 @@ class OnlineClosedLoopRunner:
         }
         self.tick_logs.append(tick_record)
         return tick_record
+
+    def _poll_events(self) -> dict[str, Any]:
+        return self.client.poll_events(
+            since_ts_us=self.since_ts_us, limit=100, agent_id=self.ops_agent.agent_id,
+        )
 
     def run(
         self,

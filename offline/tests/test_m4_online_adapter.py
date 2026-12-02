@@ -391,6 +391,28 @@ class TestM4OnlineAdapter(unittest.TestCase):
         vanished_call = next(log for log in client.call_log if log["path"].endswith("/BGV0006"))
         self.assertEqual((vanished_call["httpStatus"], vanished_call["code"]), (404, 1003))
 
+    def test_parallel_snapshot_preserves_running_and_disappeared_services(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.vanished_service = "BGV0006"
+        client = self._mock_client(state)
+        read_detail = client.get_service_detail
+        simultaneous_reads = threading.Barrier(2, timeout=5)
+
+        def read_together(service_id, *, agent_id):
+            simultaneous_reads.wait()
+            return read_detail(service_id, agent_id=agent_id)
+
+        runner = OnlineClosedLoopRunner(
+            client, RuleDecisionBackend(), config=OnlineRunnerConfig(parallel_service_details=True),
+        )
+        with patch.object(client, "get_service_detail", side_effect=read_together):
+            ctrl = runner.sync_snapshot()
+
+        self.assertEqual(set(ctrl.services), {state.svc.service_id})
+        self.assertEqual(runner.service_status["BGV0006"], "finished")
+        self.assertEqual(ctrl.active_paths[state.svc.service_id], tuple(state.current_path))
+        self.assertEqual(client.api_call_count, len(client.call_log))
+
     def test_waits_for_scene_start_and_snapshot_initialization(self) -> None:
         state = _MockOfficialSimulatorState(self.project_root)
         state.trigger_degrade_event()
@@ -456,6 +478,70 @@ class TestM4OnlineAdapter(unittest.TestCase):
         self.assertEqual([c["code"] for c in reads], [2003, 2003, 0])
         self.assertIsNotNone(reads[1]["retryOf"])
         self.assertEqual(sleep.call_args_list, [call(0.5), call(0.5)])
+
+    def test_events_are_buffered_during_path_confirmation_and_processed_once(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        state.path_adjustment_reads = 2
+        client = self._mock_client(state, max_retries=0)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            poll_events_during_confirmation=True,
+        ))
+        first = runner.run_once(tick_idx=1)
+        self.assertEqual(first["submissions"][0]["confirmation"]["status"], "pending")
+
+        state.events_emitted.append({
+            "eventId": "EVT002", "type": "service_state_changed",
+            "tsUs": state.t0_ts_us + 181_000_000,
+            "payload": {"serviceId": state.svc.service_id, "status": "running"},
+        })
+        waiting = runner.run_once(tick_idx=2)
+        self.assertEqual(waiting["bufferedEventIds"], ["EVT002"])
+        self.assertFalse(waiting["acted"])
+        self.assertEqual(len(state.path_requests), 1)
+
+        confirmed = runner.run_once(tick_idx=3)
+        self.assertEqual(confirmed["pathConfirmation"]["status"], "confirmed")
+        self.assertEqual(confirmed["eventsCount"], 1)
+        self.assertEqual(runner.run_once(tick_idx=4)["eventsCount"], 0)
+        self.assertEqual(len(state.path_requests), 1)
+
+    def test_path_confirmation_recovers_from_transport_timeouts_without_reposting(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        state.trigger_degrade_event()
+        client = self._mock_client(state, max_retries=1)
+        open_request = client._opener.open
+        confirmation_failures = 0
+
+        def open_with_confirmation_timeouts(request, **kwargs):
+            nonlocal confirmation_failures
+            if (
+                state.path_requests
+                and request.get_method() == "GET"
+                and urlparse(request.full_url).path.endswith(f"/{state.svc.service_id}/path")
+                and confirmation_failures < 4
+            ):
+                confirmation_failures += 1
+                raise TimeoutError("simulator path read timed out")
+            return open_request(request, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                poll_interval_sec=0, max_ticks=3, out_dir=Path(tmpdir),
+            ))
+            with (
+                patch.object(client._opener, "open", side_effect=open_with_confirmation_timeouts),
+                patch("b03_offline.online_adapter.time.sleep"),
+            ):
+                summary = runner.run()
+            trace = [json.loads(line) for line in Path(summary["traceFile"]).read_text().splitlines()]
+
+        self.assertEqual(len(state.path_requests), 1)
+        self.assertEqual(trace[0]["submissions"][0]["confirmation"]["status"], "pending")
+        self.assertIn("simulator path read timed out", trace[1]["pathConfirmation"]["error"])
+        self.assertEqual(trace[2]["pathConfirmation"]["status"], "confirmed")
+        self.assertEqual(summary["confirmedSubmissions"], 1)
+        self.assertEqual(summary["unconfirmedAcceptedSubmissions"], 0)
 
     def test_observed_path_id_must_match_the_accepted_path(self) -> None:
         state = _MockOfficialSimulatorState(self.project_root)
@@ -561,6 +647,42 @@ class TestM4OnlineAdapter(unittest.TestCase):
                 self.assertEqual(record["backendStats"]["llmCalls"], sum(o["backendStats"]["llmCalls"] for o in orders))
                 self.assertFalse(record["backendStats"]["fallbackTriggered"])
                 self.assertEqual(record["executedIllegalMutations"], 0)
+
+    def test_topology_event_work_orders_stay_ahead_of_unrelated_pending_work(self) -> None:
+        client = self._multi_service_client()
+        client.get_links.return_value.append({
+            "linkId": "L2", "srcNodeId": "N1", "dstNodeId": "N2",
+            "status": "down", "params": {"bandwidthBps": 10},
+        })
+        paths = {"TSV0001": ["L2"], "TSV0002": [], "TSV0003": ["L2"]}
+        client.get_service_path.side_effect = lambda sid, *, agent_id: {
+            "segments": [{"type": "link", "id": lid} for lid in paths[sid]],
+        }
+        get_service_detail = client.get_service_detail.side_effect
+        client.get_service_detail.side_effect = lambda sid, *, agent_id: {
+            **get_service_detail(sid, agent_id=agent_id),
+            "path": client.get_service_path(sid, agent_id=agent_id),
+        }
+        client.poll_events.side_effect = [
+            {"events": [{"eventId": "link-down", "type": "link_state_changed", "tsUs": 10,
+                         "payload": {"linkId": "L2", "event": "link_down"}}], "nextSinceTsUs": 10},
+            {"events": []},
+            {"events": []},
+        ]
+
+        def apply_path(*, service_id, link_ids, **_):
+            paths[service_id] = list(link_ids)
+            return {"result": "accepted"}
+
+        client.set_service_path.side_effect = apply_path
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            max_work_orders_per_tick=1, prioritize_topology_events=True,
+        ))
+        with patch("b03_offline.online_adapter.time.sleep"):
+            orders = [runner.run_once(tick_idx=tick)["workOrders"][0] for tick in range(1, 4)]
+
+        self.assertEqual([order["serviceIds"] for order in orders], [["TSV0003"], ["TSV0001"], ["TSV0002"]])
+        self.assertEqual([order["eventIds"] for order in orders], [["link-down"], ["link-down"], []])
 
     def test_chunked_dispatch_replans_unsubmitted_paths_after_rejection(self) -> None:
         client = self._multi_service_client()
@@ -749,6 +871,25 @@ class TestM4OnlineAdapter(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_path_submission_can_wait_longer_than_path_queries(self) -> None:
+        state = _MockOfficialSimulatorState(self.project_root)
+        client = self._mock_client(state, timeout_sec=6, path_submit_timeout_sec=10)
+        service = state.svc
+        with patch.object(client._opener, "open", wraps=client._opener.open) as open_request:
+            receipt = client.set_service_path(
+                service_id=service.service_id,
+                src_node_id=service.src_node_id,
+                dst_node_id=service.dst_node_id,
+                link_ids=state.current_path,
+            )
+            path = client.get_service_path(service.service_id)
+
+        self.assertEqual(receipt["pathId"], path["pathId"])
+        self.assertEqual(
+            [(req.args[0].get_method(), req.kwargs["timeout"]) for req in open_request.call_args_list],
+            [("POST", 10), ("GET", 6)],
+        )
+
     def test_online_closed_loop_with_mock_llm_reroutes_and_verifies(self) -> None:
         """端到端在线闭环：启动仿真 → 轮询 180s 劣化事件 → 双智能体决策 → POST 路径生效且五项 QoS 达标。"""
         state = _MockOfficialSimulatorState(self.project_root)
@@ -870,6 +1011,42 @@ class TestM4OnlineAdapter(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_client_bypasses_proxy_for_host_containers_internal_and_retries_http_exception(self) -> None:
+        import http.client
+        import io
+
+        client = OfficialSimulatorClient(
+            base_url="http://host.containers.internal:10100",
+            open_token="tok",
+            max_retries=1,
+            retry_backoff_sec=0.01,
+        )
+        ok_body = json.dumps({"code": 0, "msg": "ok", "data": {"nodes": [], "links": []}}).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return ok_body
+
+        with (
+            patch.object(
+                client._opener,
+                "open",
+                side_effect=[http.client.BadStatusLine("reset"), _FakeResp()],
+            ) as open_mock,
+            patch("urllib.request.urlopen", side_effect=AssertionError("must bypass proxy for host.containers.internal")),
+        ):
+            topo = client.get_topology()
+        self.assertEqual(topo, {"nodes": [], "links": []})
+        self.assertEqual(open_mock.call_count, 2)
 
 
 if __name__ == "__main__":

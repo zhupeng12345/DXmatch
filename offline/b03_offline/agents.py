@@ -463,14 +463,17 @@ def _extract_fallback_tool_calls(content: str) -> list[tuple[str, dict[str, Any]
 
 
 def _urlopen_no_local_proxy(req: urllib.request.Request, *, timeout: float):
-    """对回环与私网地址（127.x / localhost / 10.x / 172.16-31.x / 192.168.x）绕过环境变量 HTTP 代理。"""
-    host = urllib.parse.urlparse(req.full_url).hostname or ""
+    """对回环、私网与容器内部地址（含 host.containers.internal / host.docker.internal）绕过环境变量 HTTP 代理。"""
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
     is_private = (
-        host in {"localhost", "127.0.0.1", "::1"}
+        host in {"localhost", "127.0.0.1", "::1", "host.containers.internal", "host.docker.internal"}
         or host.startswith("127.")
         or host.startswith("10.")
         or host.startswith("192.168.")
         or any(host.startswith(f"172.{i}.") for i in range(16, 32))
+        or host.endswith(".internal")
+        or host.endswith(".local")
+        or (bool(host) and "." not in host and ":" not in host)
     )
     if is_private:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -495,6 +498,7 @@ class OpenAICompatibleLLMBackend:
         retry_backoff_sec: float = 0.25,
         max_rounds: int = 12,
         temperature: float = 0.0,
+        stop_after_decisions: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -506,6 +510,7 @@ class OpenAICompatibleLLMBackend:
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self.max_rounds = max_rounds
         self.temperature = temperature
+        self.stop_after_decisions = stop_after_decisions
 
     def _chat_completion(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
@@ -569,9 +574,13 @@ class OpenAICompatibleLLMBackend:
         total_tokens = 0
         final_message = ""
         error_msg: str | None = None
+        required_services = {item["serviceId"] for item in work_order.affected_services}
 
         try:
             for round_idx in range(self.max_rounds):
+                if self.stop_after_decisions and required_services and required_services <= runtime.decisions.keys():
+                    # The online runner uses the tool decisions to submit paths.
+                    break
                 if (
                     self.total_timeout_sec is not None
                     and (time.perf_counter() - t0) >= self.total_timeout_sec

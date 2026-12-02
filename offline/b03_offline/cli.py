@@ -416,8 +416,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="大模型网关 Bearer 密钥（官方默认 sk-aieval-default-master-key）",
     )
     online_cmd.add_argument("--sim-timeout", type=float, default=6.0, help="仿真 API 单次超时秒数（官方建议 6s）")
+    online_cmd.add_argument("--path-submit-timeout", type=float, help="路径下发请求的单次超时秒数，默认沿用 --sim-timeout")
     online_cmd.add_argument("--llm-timeout", type=float, default=15.0, help="LLM 单次请求超时秒数（默认 15s）")
     online_cmd.add_argument("--total-timeout", type=float, default=25.0, help="单工单 LLM 总超时秒数（默认 25s）")
+    online_cmd.add_argument(
+        "--stop-after-decisions",
+        action="store_true",
+        help="工单全部业务已有工具决策时结束 LLM 对话，省去最后一轮文字总结",
+    )
     online_cmd.add_argument(
         "--no-fallback-rule",
         action="store_true",
@@ -434,6 +440,9 @@ def _build_parser() -> argparse.ArgumentParser:
     online_cmd.add_argument("--duration-sec", type=float, default=None, help="可选：最长运行秒数")
     online_cmd.add_argument("--chunk-size", type=int, choices=(1, 2), default=1, help="每张工单的业务数（默认 1）")
     online_cmd.add_argument("--max-work-orders-per-tick", type=int, default=1, help="每轮轮询间最多派发的工单数")
+    online_cmd.add_argument("--prioritize-topology-events", action="store_true", help="优先派发当前路径受拓扑事件影响的业务")
+    online_cmd.add_argument("--poll-events-during-confirmation", action="store_true", help="等待路径生效时继续轮询并暂存事件")
+    online_cmd.add_argument("--parallel-service-details", action="store_true", help="使用两个并发请求读取业务详情")
     online_cmd.add_argument("--bandwidth-headroom", type=float, default=0, help="带宽余量比例（如 0.03 表示 3%%）")
     online_cmd.add_argument("--rx-confirmation-windows", type=int, default=2, help="RX 触发换路所需的连续超限窗数")
     online_cmd.add_argument("--rx-reroute-cooldown", type=float, default=20, help="抑制 RX 主动换路的冷却秒数")
@@ -480,6 +489,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run-online" and not args.rx_check_interval > 0:
         parser.error("--rx-check-interval 必须大于 0")
+    if args.command == "run-online" and args.path_submit_timeout is not None and not args.path_submit_timeout > 0:
+        parser.error("--path-submit-timeout 必须大于 0")
 
     try:
         project_root = (
@@ -609,6 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url=args.sim_url,
                 open_token=args.token,
                 timeout_sec=args.sim_timeout,
+                path_submit_timeout_sec=args.path_submit_timeout,
             )
             primary_backend: DecisionBackend
             fallback_backend: DecisionBackend | None = None
@@ -625,6 +637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     api_key=args.api_key,
                     timeout_sec=args.llm_timeout,
                     total_timeout_sec=args.total_timeout,
+                    stop_after_decisions=args.stop_after_decisions,
                 )
                 if not args.no_fallback_rule:
                     fallback_backend = RuleDecisionBackend()
@@ -650,6 +663,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     rx_confirmation_windows=args.rx_confirmation_windows,
                     rx_reroute_cooldown_sec=args.rx_reroute_cooldown,
                     max_work_orders_per_tick=args.max_work_orders_per_tick,
+                    prioritize_topology_events=args.prioritize_topology_events,
+                    poll_events_during_confirmation=args.poll_events_during_confirmation,
+                    parallel_service_details=args.parallel_service_details,
                 ),
             )
             result = runner.run(

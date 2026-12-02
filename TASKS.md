@@ -108,6 +108,21 @@ python3 offline/scripts/evaluate_official_experiment.py \
 
 先挑一个由本轮数据支持的方向，在同一个脚本、同样条件下对比基线和候选。`script-01` 做复现，`script-02` 做 1560 秒新增业务验收，`script-08` 检验断链与链路恢复。资源允许时让每组至少重复两次，验证趋势是否一致。候选需保持已执行非法变更为 0、受理后能核对实际生效、高优业务表现不退化，并在有效评分维度或对应原始指标上改善，才替换基线。每轮留一行记录 `提交 / 模型 / 配置 / 脚本 / instanceId / taskId / 七项状态 / 样本数 / 结论`。
 
+复现 69.092 分的 `script-01` 实例 `20261202-015040` 时，经 LiteLLM 使用 `qwen2.5-0.5b-b03-sft-v2`，评分配置为 `6bbd7ce6-f7f0-4391-877b-0d9c8958d91f`（版本 `20261103`）。以当前代码构建 ResCtl，在部署配置中启用以下设置。
+
+```dotenv
+B03_CAPACITY_MODE=directional
+B03_PRIORITY_POLICY=test_first
+B03_HEADROOM=0.03
+B03_RX_TRIGGER=1
+B03_RX_REROUTE_COOLDOWN=90
+B03_STOP_AFTER_DECISIONS=1
+B03_PATH_SUBMIT_TIMEOUT=10
+B03_PRIORITIZE_TOPOLOGY_EVENTS=1
+B03_POLL_EVENTS_DURING_CONFIRMATION=1
+B03_PARALLEL_SERVICE_DETAILS=1
+```
+
 ### P3 · 更新证明材料并演练提交
 
 1. 队友按通过验收的版本刷新实验图表、运行记录和 10010 明细。扩展实验用独立目录，保留旧结果的版本和来源。

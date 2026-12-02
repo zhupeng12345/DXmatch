@@ -1,10 +1,13 @@
 """A2A transport for the separately deployed operations agent."""
 
 from dataclasses import asdict
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import time
 from typing import Sequence
+import urllib.error
 import urllib.request
 
 from .agents import A2AWorkOrder, OpsAgent
@@ -44,8 +47,19 @@ class RemoteOpsAgent(OpsAgent):
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
         )
-        with self.http.open(request, timeout=5) as response:
-            return A2AWorkOrder(**json.load(response))
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with self.http.open(request, timeout=15) as response:
+                    return A2AWorkOrder(**json.load(response))
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
 
 def diagnose_snapshot(body, ops_agent=None):
