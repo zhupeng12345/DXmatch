@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from typing import Sequence
+from urllib.error import URLError
 import urllib.request
 
 from .agents import A2AWorkOrder, OpsAgent
@@ -13,6 +14,15 @@ from .data_loader import Link, LinkParams, Node, Position, QoSRequirement, Scrip
 from .graph import NetworkGraph
 from .qos import evaluate_path
 from .teammate_ops import TeammateOpsAgent
+
+
+SEARCH_CONFIG_FIELDS = (
+    "max_candidates",
+    "max_expansions",
+    "max_hops",
+    "transit_node_types",
+    "exclude_current_path",
+)
 
 
 class RemoteOpsAgent(OpsAgent):
@@ -40,12 +50,36 @@ class RemoteOpsAgent(OpsAgent):
             "events": [asdict(event) for event in events],
             "targets": target_service_ids,
             "new": sorted(newly_added_ids or ()),
+            **{field: getattr(controller, field) for field in SEARCH_CONFIG_FIELDS},
         }
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
         )
-        with self.http.open(request, timeout=5) as response:
-            return A2AWorkOrder(**json.load(response))
+        try:
+            with self.http.open(request, timeout=5) as response:
+                return A2AWorkOrder(**json.load(response))
+        except URLError as error:
+            if not isinstance(error.reason, TimeoutError):
+                raise
+        except TimeoutError:
+            pass
+
+        order = super().diagnose(
+            controller, work_order_id=work_order_id, time_sec=time_sec,
+            events=events, target_service_ids=target_service_ids, newly_added_ids=newly_added_ids,
+        )
+        for service in order.affected_services:
+            service["teammateRouteAssessment"] = {
+                "engine": "teammate.qos_route",
+                "individualQosSearch": {
+                    "status": "SEARCH_LIMITED", "limitReason": "A2A_TIMEOUT", "routeCount": 0,
+                },
+                "alternatives": [],
+                "capacitySearch": {
+                    "status": "SEARCH_LIMITED", "limitReason": "A2A_TIMEOUT", "candidateCount": 0,
+                },
+            }
+        return order
 
 
 def diagnose_snapshot(body, ops_agent=None):
@@ -59,6 +93,7 @@ def diagnose_snapshot(body, ops_agent=None):
         NetworkGraph(body["scenario"], {}, nodes, links), services,
         capacity_mode=body["capacity_mode"], priority_policy=body["priority_policy"],
         bandwidth_headroom=body["bandwidth_headroom"],
+        **{field: body[field] for field in SEARCH_CONFIG_FIELDS if field in body},
     )
     ctrl.state_version = body["state_version"]
     for sid, path in body["paths"].items():
@@ -91,6 +126,7 @@ class OpsRequestHandler(BaseHTTPRequestHandler):
                     "priority_policy", "bandwidth_headroom", "state_version", "work_order_id",
                     "time_sec", "events", "targets", "new",
                 ],
+                "optionalSnapshotFields": list(SEARCH_CONFIG_FIELDS),
                 "response": "A2AWorkOrder",
                 "extensionField": "affected_services[].teammateRouteAssessment",
             })

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from time import monotonic
 from typing import Any, Sequence
 
 from teammate.运维agent.qos_route import Network as TeammateNetwork
@@ -21,10 +22,16 @@ def _decimal(value: int | float) -> Decimal:
 class TeammateOpsAgent(OpsAgent):
     """Build the existing A2A work order and attach live QoS route evidence."""
 
-    def __init__(self, *, route_count: int = 2) -> None:
+    def __init__(
+        self, *, route_count: int = 2, max_individual_expansions: int = 5000, search_timeout_sec: float = 2.0,
+    ) -> None:
         if route_count < 1:
             raise ValueError("route_count must be positive")
+        if max_individual_expansions < 1 or not 0 < search_timeout_sec < float("inf"):
+            raise ValueError("route search budgets must be positive and finite")
         self.route_count = route_count
+        self.max_individual_expansions = max_individual_expansions
+        self.search_timeout_sec = search_timeout_sec
 
     def diagnose(
         self,
@@ -36,6 +43,7 @@ class TeammateOpsAgent(OpsAgent):
         target_service_ids: Sequence[str],
         newly_added_ids: set[str] | None = None,
     ) -> A2AWorkOrder:
+        deadline = monotonic() + self.search_timeout_sec
         work_order = super().diagnose(
             controller,
             work_order_id=work_order_id,
@@ -53,6 +61,7 @@ class TeammateOpsAgent(OpsAgent):
                 controller,
                 route_network,
                 controller.services[service_id],
+                deadline=deadline,
             )
             enriched_services.append(affected_with_route)
         return replace(work_order, affected_services=enriched_services)
@@ -99,6 +108,8 @@ class TeammateOpsAgent(OpsAgent):
         controller: CapacityController,
         route_network: TeammateNetwork,
         service: Service,
+        *,
+        deadline: float,
     ) -> dict[str, Any]:
         service_data = {
             "serviceId": service.service_id,
@@ -111,7 +122,10 @@ class TeammateOpsAgent(OpsAgent):
         }
         active_path = controller.active_paths.get(service.service_id)
 
-        individual_result = route_network.route(service_data, [], self.route_count + 1)
+        individual_result = route_network.route(
+            service_data, [], self.route_count + 1,
+            max_expansions=self.max_individual_expansions, deadline=deadline,
+        )
         alternatives = []
         for route in individual_result["routes"]:
             link_ids = tuple(route["links"])
@@ -157,24 +171,37 @@ class TeammateOpsAgent(OpsAgent):
             transit_node_types=controller.transit_node_types,
             available_bw_fn=available_bandwidth,
             exclude_link_sequences=excluded_paths,
+            deadline=deadline,
         )
         failure_code = (
             capacity_result.failure_reason.split(":", 1)[0]
             if capacity_result.failure_reason else None
         )
+        individual_search = {
+            "status": "FOUND" if individual_result["routes"] else "NO_PATH",
+            "routeCount": len(individual_result["routes"]),
+        }
+        limit_reason = individual_result["limitReason"]
+        if limit_reason is not None:
+            if not individual_result["routes"]:
+                individual_search["status"] = "SEARCH_LIMITED"
+            individual_search.update(
+                budgetExhausted=True, limitReason=limit_reason,
+                expansionsUsed=individual_result["expansionsUsed"],
+            )
+        capacity_search = {
+            "status": capacity_result.status,
+            "failureCode": failure_code,
+            "candidateCount": len(capacity_result.candidates),
+            "budgetExhausted": capacity_result.budget_exhausted,
+            "expansionsUsed": capacity_result.expansions_used,
+            "maxExpansions": capacity_result.max_expansions,
+        }
+        if capacity_result.deadline_exhausted:
+            capacity_search["limitReason"] = "DEADLINE"
         return {
             "engine": "teammate.qos_route",
-            "individualQosSearch": {
-                "status": "FOUND" if individual_result["routes"] else "NO_PATH",
-                "routeCount": len(individual_result["routes"]),
-            },
+            "individualQosSearch": individual_search,
             "alternatives": alternatives,
-            "capacitySearch": {
-                "status": capacity_result.status,
-                "failureCode": failure_code,
-                "candidateCount": len(capacity_result.candidates),
-                "budgetExhausted": capacity_result.budget_exhausted,
-                "expansionsUsed": capacity_result.expansions_used,
-                "maxExpansions": capacity_result.max_expansions,
-            },
+            "capacitySearch": capacity_search,
         }
