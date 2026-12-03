@@ -83,6 +83,10 @@ class TestDeploymentSupervisor(unittest.TestCase):
         environment["B03_UI_URL"] = "http://host.containers.internal:10000"
         environment["B03_SIM_URL"] = "http://host.containers.internal:10100"
         environment["B03_ENABLE_OPEN_API_FALLBACK"] = "1"
+        environment["B03_PARALLEL_SERVICE_DETAILS"] = "1"
+        environment["B03_CONGESTION_RELIEF"] = "1"
+        environment["B03_DETAIL_WORKERS"] = "6"
+        environment["B03_DEFER_COOLDOWN"] = "90"
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "output"
             with (
@@ -100,3 +104,6 @@ class TestDeploymentSupervisor(unittest.TestCase):
             cmd = launch.call_args[0][0]
             self.assertEqual(cmd[cmd.index("--instance-id") + 1], "20261204-080100")
             self.assertEqual(cmd[cmd.index("--t0-ts-us") + 1], "1796200000123456")
+            self.assertIn("--congestion-relief", cmd)
+            self.assertEqual(cmd[cmd.index("--detail-workers") + 1], "6")
+            self.assertEqual(cmd[cmd.index("--defer-cooldown") + 1], "90")

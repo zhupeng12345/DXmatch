@@ -1048,6 +1048,104 @@ class TestM4OnlineAdapter(unittest.TestCase):
         self.assertEqual(topo, {"nodes": [], "links": []})
         self.assertEqual(open_mock.call_count, 2)
 
+    def test_congestion_relief_prevents_high_priority_defer_starvation(self) -> None:
+        """高优先级业务因无路 DEFER 后进入 defer_cooldown，下一 tick 立即放行低优先级拥塞业务减压。"""
+        client = Mock()
+        client.get_time.return_value = {"tsUs": 1_000_000}
+        client.poll_events.return_value = {"events": []}
+        client.get_topology.return_value = {
+            "nodes": [
+                {"nodeId": "N1", "nodeType": "uav", "x": 0, "y": 0},
+                {"nodeId": "N2", "nodeType": "ground", "x": 1, "y": 0},
+                {"nodeId": "N3", "nodeType": "ground", "x": 2, "y": 0},
+                {"nodeId": "N4", "nodeType": "uav", "x": 3, "y": 0},
+            ],
+            "links": [
+                {"linkId": "L_STUCK", "srcNodeId": "N1", "dstNodeId": "N2", "status": "up", "params": {"bandwidthBps": 10}},
+                {"linkId": "L_HOT", "srcNodeId": "N2", "dstNodeId": "N3", "status": "up", "params": {"bandwidthBps": 10}},
+                {"linkId": "L_ALT", "srcNodeId": "N2", "dstNodeId": "N3", "status": "up", "params": {"bandwidthBps": 30}},
+                {"linkId": "L_OUT", "srcNodeId": "N3", "dstNodeId": "N4", "status": "up", "params": {"bandwidthBps": 30}},
+            ],
+        }
+        client.get_links.return_value = list(client.get_topology.return_value["links"])
+        paths = {
+            "BG0001": ["L_STUCK", "L_HOT", "L_OUT"],
+            "TSV0008": ["L_STUCK"],
+            "TSV0009": ["L_HOT", "L_OUT"],
+        }
+        services = [
+            {"serviceId": "BG0001", "category": "background", "status": "running", "priority": 1,
+             "srcNodeId": "N1", "dstNodeId": "N4", "requirement": {"bandwidthBps": 8}},
+            {"serviceId": "TSV0008", "category": "test", "status": "running", "priority": 8,
+             "srcNodeId": "N1", "dstNodeId": "N2", "requirement": {"bandwidthBps": 6}},
+            {"serviceId": "TSV0009", "category": "test", "status": "running", "priority": 4,
+             "srcNodeId": "N2", "dstNodeId": "N4", "requirement": {"bandwidthBps": 6}},
+        ]
+        client.get_services.return_value = services
+        client.get_service_path.side_effect = lambda sid, *, agent_id: {
+            "segments": [{"type": "link", "id": lid} for lid in paths[sid]],
+        }
+        client.get_service_detail.side_effect = lambda sid, *, agent_id: {
+            **next(s for s in services if s["serviceId"] == sid),
+            "path": client.get_service_path(sid, agent_id=agent_id),
+        }
+
+        def apply_path(*, service_id, link_ids, **_):
+            paths[service_id] = list(link_ids)
+            return {"result": "accepted"}
+
+        client.set_service_path.side_effect = apply_path
+        runner = OnlineClosedLoopRunner(
+            client,
+            RuleDecisionBackend(),
+            config=OnlineRunnerConfig(
+                max_work_orders_per_tick=1,
+                congestion_relief=True,
+                defer_cooldown_sec=90.0,
+                priority_policy="test_first",
+                detail_workers=4,
+                enable_rx_trigger=True,
+                rx_check_interval_sec=1.0,
+            ),
+        )
+        with (
+            patch("b03_offline.online_adapter.time.sleep"),
+            patch("b03_offline.online_adapter.time.monotonic", return_value=10.0) as clock,
+        ):
+            r1 = runner.run_once(tick_idx=1)
+            clock.return_value = 15.0
+            r2 = runner.run_once(tick_idx=2)
+            clock.return_value = 20.0
+            r3 = runner.run_once(tick_idx=3)
+
+        self.assertEqual([o["serviceIds"] for o in r1["workOrders"]], [["TSV0008"]])
+        self.assertEqual(r1["decisions"]["TSV0008"]["action"], "DEFER")
+        self.assertEqual([o["serviceIds"] for o in r2["workOrders"]], [["TSV0009"]])
+        self.assertEqual(r2["decisions"]["TSV0009"]["action"], "APPLY_PATH")
+        self.assertEqual(paths["TSV0009"], ["L_ALT", "L_OUT"])
+        # tick 3 仍在 defer_cooldown=90s 内，TSV0008 不得重复触发无意义 DEFER 饥饿
+        self.assertFalse(r3["acted"])
+
+    def test_set_service_path_never_retries_transport_timeout_to_avoid_duplicate_request_id(self) -> None:
+        """POST /path 遇到传输超时不得用同一 requestId 重试，防止评测机判定 ISSUE_REQUEST_ID_DUPLICATE。"""
+        client = OfficialSimulatorClient(
+            base_url="http://127.0.0.1:10100",
+            open_token="tok",
+            max_retries=2,
+            retry_backoff_sec=0.01,
+            path_submit_timeout_sec=30.0,
+        )
+        with patch.object(client._opener, "open", side_effect=TimeoutError("read timed out")) as open_mock:
+            with self.assertRaises(SimulatorAPIError):
+                client.set_service_path(
+                    service_id="TSV0008",
+                    src_node_id="N1",
+                    dst_node_id="N2",
+                    link_ids=("L1",),
+                    request_id="req-no-dup-1",
+                )
+        self.assertEqual(open_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

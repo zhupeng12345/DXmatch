@@ -184,6 +184,12 @@ def main():
                     command.append("--poll-events-during-confirmation")
                 if os.environ.get("B03_PARALLEL_SERVICE_DETAILS") == "1":
                     command.append("--parallel-service-details")
+                    if detail_workers := os.environ.get("B03_DETAIL_WORKERS"):
+                        command.extend(["--detail-workers", detail_workers])
+                if os.environ.get("B03_CONGESTION_RELIEF") == "1":
+                    command.append("--congestion-relief")
+                    if defer_cooldown := os.environ.get("B03_DEFER_COOLDOWN"):
+                        command.extend(["--defer-cooldown", defer_cooldown])
                 process = subprocess.Popen(command)
                 next_start = None
             time.sleep(2)

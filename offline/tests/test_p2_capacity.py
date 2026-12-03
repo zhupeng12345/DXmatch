@@ -367,6 +367,60 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         self.assertFalse(r2.get("idempotentReplay", False))
         self.assertIsNotNone(ctrl.active_paths["S2"])
 
+    def test_delta_capacity_relief_escapes_second_bottleneck_without_new_overload(self) -> None:
+        """Δ=0 增量减压：共享接入链路必经且已超载时，可逃离第二处核心超载链路且不引入新超载，逃离后不再震荡。"""
+        nodes = _mini_nodes()
+        links = {
+            "L_ACC": Link("L_ACC", "5g", "U1", "G1", LinkParams(2.0, 1.0, 10_000_000, 1e-6, 0.001)),
+            "L_CORE_HOT": Link("L_CORE_HOT", "5g", "G1", "G2", LinkParams(2.0, 1.0, 10_000_000, 1e-6, 0.001)),
+            "L_ALT1": Link("L_ALT1", "5g", "G1", "G3", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_ALT2": Link("L_ALT2", "5g", "G3", "G2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_OUT": Link("L_OUT", "5g", "G2", "U2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+        }
+        services = {
+            "BG1": _make_service("BG1", "U1", "U2", 8_000_000, priority=1, category="background"),
+            "TSV1": _make_service("TSV1", "U1", "U2", 6_000_000, priority=8, category="test"),
+        }
+
+        def build_ctrl(*, relief: bool) -> CapacityController:
+            ctrl = CapacityController(
+                NetworkGraph("delta_relief", {"w": 4000.0, "h": 4000.0}, nodes, links),
+                services,
+                capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+                allow_shared_bottleneck_relief=relief,
+                load_aware_ranking=relief,
+            )
+            for sid in ("BG1", "TSV1"):
+                path = ("L_ACC", "L_CORE_HOT", "L_OUT")
+                nids = ("U1", "G1", "G2", "U2")
+                ctrl.ledger.reserve_observed_path(services[sid], path, nids)
+                ctrl.active_paths[sid] = path
+                ctrl.active_nodes[sid] = nids
+            return ctrl
+
+        strict_ctrl = build_ctrl(relief=False)
+        strict_fp = strict_ctrl.find_paths("TSV1")
+        self.assertEqual(strict_fp["candidates"], [])
+
+        relief_ctrl = build_ctrl(relief=True)
+        relief_fp = relief_ctrl.find_paths("TSV1")
+        self.assertEqual(len(relief_fp["candidates"]), 1)
+        cand = relief_fp["candidates"][0]
+        self.assertEqual(cand["linkIds"], ["L_ACC", "L_ALT1", "L_ALT2", "L_OUT"])
+        self.assertTrue(cand.get("deltaRelief"))
+
+        applied = relief_ctrl.apply_path("TSV1", cand["candidateId"], "req-relief-1")
+        self.assertTrue(applied["accepted"])
+        self.assertTrue(applied["deltaRelief"])
+        self.assertEqual(relief_ctrl.active_paths["TSV1"], ("L_ACC", "L_ALT1", "L_ALT2", "L_OUT"))
+        # L_CORE_HOT 应已脱离超载，仅剩必经接入链路 L_ACC 超载
+        overloaded = {s["linkId"] for s in relief_ctrl.ledger.find_overloaded_slots(relief_ctrl.graph)}
+        self.assertEqual(overloaded, {"L_ACC"})
+
+        # 再次寻路：已只剩 1 条无法逃离的必经接入超载，必须返回空候选（零无意义震荡）
+        second_fp = relief_ctrl.find_paths("TSV1")
+        self.assertEqual(second_fp["candidates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

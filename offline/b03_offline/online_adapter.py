@@ -132,6 +132,7 @@ class OfficialSimulatorClient:
         correlation_id: str | None = None,
         retry_codes: tuple[int, ...] = (),
         timeout_sec: float | None = None,
+        retry_on_transport_error: bool = True,
     ) -> dict[str, Any]:
         url = f"{self.api_prefix}{path}"
         if params:
@@ -215,7 +216,7 @@ class OfficialSimulatorClient:
                     f"无法连接或超时 ({method} {path}): {exc}",
                     endpoint=path,
                 )
-                if attempt < self.max_retries:
+                if retry_on_transport_error and attempt < self.max_retries:
                     time.sleep(self.retry_backoff_sec * (2**attempt))
                     continue
                 raise last_exc from exc
@@ -345,6 +346,7 @@ class OfficialSimulatorClient:
             agent_id=agent_id,
             correlation_id=req_id,
             timeout_sec=self.path_submit_timeout_sec,
+            retry_on_transport_error=False,
         )["data"]
 
     def poll_events(
@@ -521,6 +523,9 @@ class OnlineRunnerConfig:
     prioritize_topology_events: bool = False
     poll_events_during_confirmation: bool = False
     parallel_service_details: bool = False
+    detail_workers: int = 2
+    congestion_relief: bool = False
+    defer_cooldown_sec: float = 90.0
 
     def __post_init__(self) -> None:
         if self.chunk_size not in (1, 2):
@@ -533,6 +538,10 @@ class OnlineRunnerConfig:
             raise ValueError("RX 确认窗口数必须大于 0，换路冷却时间必须非负")
         if self.max_work_orders_per_tick is not None and self.max_work_orders_per_tick < 1:
             raise ValueError("每轮工单上限必须大于 0")
+        if self.detail_workers < 1:
+            raise ValueError("detail_workers 必须大于 0")
+        if self.defer_cooldown_sec < 0:
+            raise ValueError("defer_cooldown_sec 必须非负")
 
 
 class OnlineClosedLoopRunner:
@@ -569,6 +578,7 @@ class OnlineClosedLoopRunner:
         self._last_path_submission_at: dict[tuple[str, ...], float] = {}
         self._rx_windows: dict[str, tuple[tuple[str, ...], int]] = {}
         self._last_reroute_at: dict[str, float] = {}
+        self._last_defer_at: dict[str, float] = {}
         self._pending_services: set[str] = set()
         self._pending_topology_events: dict[str, list[ScriptEvent]] = {}
         self._pending_rx: dict[str, list[str]] = {}
@@ -598,7 +608,8 @@ class OnlineClosedLoopRunner:
         service_status = {str(item["serviceId"]): str(item.get("status") or "running") for item in services_raw}
         active_ids = [sid for sid, status in service_status.items() if status not in {"stopped", "finished"}]
         if self.config.parallel_service_details and len(active_ids) > 1:
-            with ThreadPoolExecutor(max_workers=2) as executor:
+            workers = max(2, min(self.config.detail_workers, len(active_ids)))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
                 details = list(executor.map(self._read_service_detail, active_ids))
         else:
             details = map(self._read_service_detail, active_ids)
@@ -629,6 +640,8 @@ class OnlineClosedLoopRunner:
             max_hops=self.config.max_hops,
             bandwidth_headroom=self.config.bandwidth_headroom,
             exclude_current_path=True,
+            allow_shared_bottleneck_relief=self.config.congestion_relief,
+            load_aware_ranking=self.config.congestion_relief,
         )
         ctrl.state_version = prev_version + 1
 
@@ -700,18 +713,26 @@ class OnlineClosedLoopRunner:
         self.last_seen_service_ids.update(managed_sids)
 
         changed_services: set[str] = set()
+        changed_link_ids: set[str] = set()
+        changed_node_ids: set[str] = set()
         changed_topology = False
         has_recovery = False
 
         for raw in raw_events:
             ev_type = str(raw.get("type") or "")
             payload = raw.get("payload") or {}
-            if ev_type == "link_state_changed":
+            if ev_type in {"link_state_changed", "link_param_change", "link_param_changed"}:
                 changed_topology = True
+                lid = str(payload.get("linkId") or "")
+                if lid:
+                    changed_link_ids.add(lid)
                 if str(payload.get("event") or "").lower() in {"up", "link_up", "recover"}:
                     has_recovery = True
             elif ev_type == "node_state_changed":
                 changed_topology = True
+                nid = str(payload.get("nodeId") or "")
+                if nid:
+                    changed_node_ids.add(nid)
                 if str(payload.get("state") or "").lower() == "online":
                     has_recovery = True
             elif ev_type == "service_state_changed":
@@ -719,15 +740,29 @@ class OnlineClosedLoopRunner:
                 if sid:
                     changed_services.add(sid)
 
+        if has_recovery:
+            self._last_defer_at.clear()
+        elif changed_link_ids or changed_node_ids:
+            for sid in list(self._last_defer_at):
+                svc = ctrl.services.get(sid)
+                if svc is None:
+                    self._last_defer_at.pop(sid, None)
+                    continue
+                cur_l = ctrl.active_paths.get(sid) or ()
+                cur_n = set(ctrl.active_nodes.get(sid) or ()) | {svc.src_node_id, svc.dst_node_id}
+                if any(lid in changed_link_ids for lid in cur_l) or bool(cur_n & changed_node_ids):
+                    self._last_defer_at.pop(sid, None)
+
         overloaded_slots = ctrl.ledger.find_overloaded_slots(ctrl.graph)
         overloaded_service_ids = {sid for slot in overloaded_slots for sid in slot["serviceIds"]}
-        if overloaded_slots and ctrl.priority_policy == PRIORITY_POLICY_TEST_FIRST:
-            # 用独立账本计算应分流的低优业务。真实预留只有在路径生效后才变更。
+        if overloaded_slots and ctrl.priority_policy == PRIORITY_POLICY_TEST_FIRST and not self.config.congestion_relief:
+            # 旧口径：用独立账本计算应分流的低优业务（不含背景业务无法在仿真器上逐出的现实约束）。
             evictions = deepcopy(ctrl.ledger).evict_overloaded_services(
                 ctrl.graph, ctrl.services, priority_policy=ctrl.priority_policy,
             )
             overloaded_service_ids = {row["serviceId"] for row in evictions}
         rx_degraded = self._sample_rx(ctrl, managed_sids) if check_rx else {}
+        now = time.monotonic()
         targets: set[str] = set()
 
         for sid in managed_sids:
@@ -741,13 +776,40 @@ class OnlineClosedLoopRunner:
 
             # 健康路径由快照直接核验，正常状态变更不要求模型重复确认。
             ev = evaluate_path(ctrl.graph, svc, cur_links, require_simple=True)
-            if not ev.passed or sid in overloaded_service_ids:
+            if not ev.passed:
                 if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
                     targets.add(sid)
                 rx_degraded.pop(sid, None)
                 continue
 
+            if sid in overloaded_service_ids:
+                if self.config.congestion_relief:
+                    defer_elapsed = now - self._last_defer_at.get(sid, -float("inf"))
+                    reroute_elapsed = now - self._last_reroute_at.get(sid, -float("inf"))
+                    touches_changed = (
+                        any(lid in changed_link_ids for lid in cur_links)
+                        or bool((set(ctrl.active_nodes.get(sid) or ()) | {svc.src_node_id, svc.dst_node_id}) & changed_node_ids)
+                    )
+                    can_retry = (
+                        has_recovery
+                        or touches_changed
+                        or sid in changed_services
+                        or sid in newly_added
+                        or (defer_elapsed >= self.config.defer_cooldown_sec and reroute_elapsed >= self.config.rx_reroute_cooldown_sec)
+                    )
+                    if can_retry and (is_initial_tick or has_recovery or touches_changed or sid in changed_services or sid in newly_added or check_rx):
+                        targets.add(sid)
+                elif is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
+                    targets.add(sid)
+                rx_degraded.pop(sid, None)
+                continue
+
             if sid in rx_degraded:
+                if self.config.congestion_relief:
+                    defer_elapsed = now - self._last_defer_at.get(sid, -float("inf"))
+                    if defer_elapsed < self.config.defer_cooldown_sec:
+                        rx_degraded.pop(sid, None)
+                        continue
                 targets.add(sid)
 
         ordered = sorted(
@@ -833,7 +895,12 @@ class OnlineClosedLoopRunner:
             for key in ("result", "pathId", "effectiveTime", "effectiveTsUs", "reason"):
                 entry[key] = receipt.get(key)
         except SimulatorAPIError as exc:
-            result = "deferred" if exc.code in SIMULATION_WAIT_CODES else "error"
+            if exc.code in SIMULATION_WAIT_CODES:
+                result = "deferred"
+            elif exc.code is None and exc.http_status is None:
+                result = "transport_uncertain"
+            else:
+                result = "error"
             entry.update(result=result, errorCode=exc.code, reason=str(exc))
         finally:
             self._last_path_submission_at[link_ids] = time.monotonic()
@@ -963,7 +1030,7 @@ class OnlineClosedLoopRunner:
         if self.config.prioritize_topology_events:
             topology_events = [
                 event for event in script_events
-                if event.event_type in {"link_state_changed", "node_state_changed"}
+                if event.event_type in {"link_state_changed", "link_param_change", "link_param_changed", "node_state_changed"}
             ]
             for sid in target_ids:
                 events = self._pending_topology_events.get(sid, []) + topology_events
@@ -972,10 +1039,16 @@ class OnlineClosedLoopRunner:
                     self._pending_topology_events[sid] = relevant
                 else:
                     self._pending_topology_events.pop(sid, None)
+        broken_sids = {
+            sid for sid in target_ids
+            if ctrl.active_paths.get(sid) is None
+            or not evaluate_path(ctrl.graph, ctrl.services[sid], ctrl.active_paths[sid], require_simple=True).passed
+        }
         target_sids = sorted(
             target_ids,
             key=lambda sid: (
                 sid not in self._pending_topology_events,
+                sid not in broken_sids,
                 service_priority_key(ctrl.services[sid], ctrl.priority_policy),
             ),
         )
@@ -1034,6 +1107,13 @@ class OnlineClosedLoopRunner:
             illegal_mutations += agent_report["executedIllegalMutations"]
             chunk_decisions = agent_report["decisions"]
             decisions.update(chunk_decisions)
+            if self.config.congestion_relief:
+                now_dec = time.monotonic()
+                for sid, dec in chunk_decisions.items():
+                    if dec["action"] == "DEFER":
+                        self._last_defer_at[sid] = now_dec
+                    elif dec["action"] == "APPLY_PATH":
+                        self._last_defer_at.pop(sid, None)
             pending_paths = [
                 (sid, tuple(dec["linkIds"]))
                 for sid, dec in chunk_decisions.items()
@@ -1042,7 +1122,7 @@ class OnlineClosedLoopRunner:
             for idx, (sid, link_ids) in enumerate(pending_paths):
                 submission = self._submit_path(tick_idx, ctrl.services[sid], link_ids)
                 submissions.append(submission)
-                if submission["result"] == "accepted":
+                if submission["result"] in {"accepted", "transport_uncertain"}:
                     confirmation = self._confirm_path(submission)
                     submission["confirmation"] = confirmation
                     if confirmation["status"] == "confirmed":

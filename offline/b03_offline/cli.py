@@ -442,7 +442,14 @@ def _build_parser() -> argparse.ArgumentParser:
     online_cmd.add_argument("--max-work-orders-per-tick", type=int, default=1, help="每轮轮询间最多派发的工单数")
     online_cmd.add_argument("--prioritize-topology-events", action="store_true", help="优先派发当前路径受拓扑事件影响的业务")
     online_cmd.add_argument("--poll-events-during-confirmation", action="store_true", help="等待路径生效时继续轮询并暂存事件")
-    online_cmd.add_argument("--parallel-service-details", action="store_true", help="使用两个并发请求读取业务详情")
+    online_cmd.add_argument("--parallel-service-details", action="store_true", help="使用并发请求读取业务详情")
+    online_cmd.add_argument("--detail-workers", type=int, default=2, help="并发读取业务详情的线程数（默认 2，建议 4-6）")
+    online_cmd.add_argument(
+        "--congestion-relief",
+        action="store_true",
+        help="启用负载感知排序、必经接入瓶颈增量减压、防饥饿暂缓冷却与无效抖动抑制",
+    )
+    online_cmd.add_argument("--defer-cooldown", type=float, default=90.0, help="congestion-relief 下 DEFER 业务的重试冷却秒数（默认 90）")
     online_cmd.add_argument("--bandwidth-headroom", type=float, default=0, help="带宽余量比例（如 0.03 表示 3%%）")
     online_cmd.add_argument("--rx-confirmation-windows", type=int, default=2, help="RX 触发换路所需的连续超限窗数")
     online_cmd.add_argument("--rx-reroute-cooldown", type=float, default=20, help="抑制 RX 主动换路的冷却秒数")
@@ -666,6 +673,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     prioritize_topology_events=args.prioritize_topology_events,
                     poll_events_during_confirmation=args.poll_events_during_confirmation,
                     parallel_service_details=args.parallel_service_details,
+                    detail_workers=args.detail_workers,
+                    congestion_relief=args.congestion_relief,
+                    defer_cooldown_sec=args.defer_cooldown,
                 ),
             )
             result = runner.run(
