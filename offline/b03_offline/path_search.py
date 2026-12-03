@@ -10,6 +10,7 @@ from __future__ import annotations
 import heapq
 from collections import deque
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Callable, Sequence
 
 from .data_loader import Service
@@ -47,6 +48,7 @@ class SearchResult:
     transit_node_types: tuple[str, ...]
     failure_reason: str | None = None
     used_reference_paths_file: bool = False
+    deadline_exhausted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,10 +77,13 @@ def _is_reachable(
     min_bandwidth_bps: int | None,
     transit_node_types: tuple[str, ...],
     available_bw_fn: AvailableBwFn | None = None,
-) -> bool:
+    deadline: float | None = None,
+) -> bool | None:
     visited = {src}
     queue: deque[str] = deque([src])
     while queue:
+        if deadline is not None and monotonic() >= deadline:
+            return None
         cur = queue.popleft()
         if cur == dst:
             return True
@@ -110,6 +115,7 @@ def search_feasible_paths(
     transit_node_types: Sequence[str] | None = ("ground",),
     exclude_link_sequences: set[tuple[str, ...]] | None = None,
     available_bw_fn: AvailableBwFn | None = None,
+    deadline: float | None = None,
 ) -> SearchResult:
     """从拓扑独立搜索满足五项 QoS 的连续无环候选路径。"""
     if max_candidates <= 0:
@@ -154,8 +160,31 @@ def search_feasible_paths(
             failure_reason=f"ENDPOINT_OFFLINE: 业务端点离线 ({', '.join(offline)})",
         )
 
+    def timed_out(
+        expansions: int = 0, candidates: tuple[CandidatePath, ...] = (), hop_limit_hit: bool = False,
+    ) -> SearchResult:
+        return SearchResult(
+            status=SEARCH_STATUS_FOUND if candidates else SEARCH_STATUS_LIMITED,
+            candidates=candidates,
+            expansions_used=expansions,
+            max_expansions=max_expansions,
+            max_candidates=max_candidates,
+            max_hops=max_hops,
+            budget_exhausted=True,
+            hop_limit_hit=hop_limit_hit,
+            transit_node_types=transit_tuple,
+            failure_reason=None if candidates else "SEARCH_LIMITED: 已达到算路时限",
+            deadline_exhausted=True,
+        )
+
     # 2. 连通性与单跳带宽预检
-    if not _is_reachable(graph, src, dst, min_bandwidth_bps=None, transit_node_types=transit_tuple):
+    reachable = _is_reachable(
+        graph, src, dst, min_bandwidth_bps=None,
+        transit_node_types=transit_tuple, deadline=deadline,
+    )
+    if reachable is None:
+        return timed_out()
+    if not reachable:
         return SearchResult(
             status=SEARCH_STATUS_NO_PATH,
             candidates=(),
@@ -169,14 +198,18 @@ def search_feasible_paths(
             failure_reason=f"TOPOLOGY_DISCONNECTED: {src} 与 {dst} 在当前可用拓扑上不连通",
         )
 
-    if not _is_reachable(
+    reachable_with_bandwidth = _is_reachable(
         graph,
         src,
         dst,
         min_bandwidth_bps=req.bandwidth_bps,
         transit_node_types=transit_tuple,
         available_bw_fn=available_bw_fn,
-    ):
+        deadline=deadline,
+    )
+    if reachable_with_bandwidth is None:
+        return timed_out()
+    if not reachable_with_bandwidth:
         bw_label = "剩余可用带宽" if available_bw_fn is not None else "标称带宽"
         return SearchResult(
             status=SEARCH_STATUS_NO_PATH,
@@ -207,6 +240,8 @@ def search_feasible_paths(
     hop_limit_hit = False
 
     while heap and len(candidates) < max_candidates:
+        if deadline is not None and monotonic() >= deadline:
+            return timed_out(expansions, tuple(candidates), hop_limit_hit)
         if expansions >= max_expansions:
             budget_exhausted = True
             break

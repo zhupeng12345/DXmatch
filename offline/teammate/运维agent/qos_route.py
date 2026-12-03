@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from itertools import count
 from pathlib import Path
+from time import monotonic
 
 
 def read_json(path):
@@ -89,11 +90,13 @@ class Network:
         return dict(result, feasible=not violations, violations=violations,
                     metrics=quality.metrics())
 
-    def remaining_delay(self, dest, req):
+    def remaining_delay(self, dest, req, *, deadline=None):
         # A bandwidth-filtered, single-metric shortest path is a lower bound.
         dist = {dest: Decimal(0)}
         queue = [(dist[dest], dest)]
         while queue:
+            if deadline is not None and monotonic() >= deadline:
+                return None
             cost, u = heapq.heappop(queue)
             if cost != dist[u]:
                 continue
@@ -107,7 +110,9 @@ class Network:
                     heapq.heappush(queue, (new, v))
         return dist
 
-    def route(self, service, references, k):
+    def route(self, service, references, k, *, max_expansions=None, deadline=None):
+        if max_expansions is not None and max_expansions < 1:
+            raise ValueError("max_expansions must be positive")
         src, dst, req = service["srcNodeId"], service["dstNodeId"], service["requirement"]
         checked = [self.check_reference(service, path) for path in references]
         best = {}
@@ -127,16 +132,25 @@ class Network:
             if p["feasible"]:
                 consider(p["nodes"], p["links"], p["metrics"])
 
-        lower = self.remaining_delay(dst, req)
+        lower = self.remaining_delay(dst, req, deadline=deadline)
         serial = count()
         queue = []
-        if src in lower:
+        expansions = 0
+        limit = "DEADLINE" if lower is None else None
+        if lower is not None and src in lower:
             queue.append((lower[src], next(serial), (src,), (), Quality()))
         while queue:
-            estimate, _, nodes, links, quality = heapq.heappop(queue)
             cap = max(p["metrics"]["delayMs"] for p in best.values()) if len(best) == k else req["delayMs"]
-            if estimate > cap:
+            if queue[0][0] > cap:
                 break
+            if deadline is not None and monotonic() >= deadline:
+                limit = "DEADLINE"
+                break
+            if max_expansions is not None and expansions >= max_expansions:
+                limit = "MAX_EXPANSIONS"
+                break
+            _, _, nodes, links, quality = heapq.heappop(queue)
+            expansions += 1
             u = nodes[-1]
             if u == dst:
                 consider(nodes, links, quality.metrics())
@@ -149,8 +163,11 @@ class Network:
                 if bound <= cap and not new.violations(req):
                     heapq.heappush(queue, (bound, next(serial), nodes + (v,),
                                            links + (lid,), new))
-        return dict(feasible=bool(best), routes=sorted(best.values(), key=rank),
-                    initialReferences=checked)
+        result = dict(feasible=bool(best), routes=sorted(best.values(), key=rank),
+                      initialReferences=checked)
+        if max_expansions is not None or deadline is not None:
+            result.update(expansionsUsed=expansions, limitReason=limit)
+        return result
 
 
 def replay(directory, script, service_id, k):

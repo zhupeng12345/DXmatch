@@ -1,6 +1,8 @@
 import json
 import unittest
 from dataclasses import asdict
+from http.server import ThreadingHTTPServer
+from threading import Thread
 
 from b03_offline.agents import OpsAgent
 from b03_offline.capacity import CapacityController
@@ -13,10 +15,13 @@ from b03_offline.data_loader import (
     Service,
 )
 from b03_offline.graph import NetworkGraph
+from b03_offline.remote_ops import OpsRequestHandler, RemoteOpsAgent
 from b03_offline.teammate_ops import TeammateOpsAgent
 
 
-def make_controller(*, reserve_alternative: bool = False) -> CapacityController:
+def make_controller(
+    *, reserve_alternative: bool = False, max_expansions: int = 1000,
+) -> CapacityController:
     nodes = {
         "UAV001": Node("UAV001", "Source", "uav", "10.0.0.1", "255.255.255.0", Position(0, 0)),
         "GND001": Node("GND001", "Ground 1", "ground", "10.0.0.2", "255.255.255.0", Position(1, 0)),
@@ -39,7 +44,7 @@ def make_controller(*, reserve_alternative: bool = False) -> CapacityController:
         capacity_mode="directional",
         priority_policy="test_first",
         max_candidates=3,
-        max_expansions=1000,
+        max_expansions=max_expansions,
         max_hops=8,
         exclude_current_path=True,
     )
@@ -109,6 +114,42 @@ class TestTeammateOpsAgent(unittest.TestCase):
         self.assertEqual(len(assessment["alternatives"]), 1)
         self.assertFalse(assessment["alternatives"][0]["capacityFeasible"])
         self.assertTrue(assessment["alternatives"][0]["capacityShortfalls"])
+
+
+class TestRemoteOpsAgent(unittest.TestCase):
+    def setUp(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OpsRequestHandler)
+        self.addCleanup(server.server_close)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        self.remote = RemoteOpsAgent(f"http://127.0.0.1:{server.server_port}")
+
+    def assert_diagnosis_matches(self, controller: CapacityController, expected_status: str) -> None:
+        args = dict(
+            work_order_id="a2a-regression",
+            time_sec=180,
+            events=[],
+            target_service_ids=["TSV0001"],
+        )
+        local = TeammateOpsAgent().diagnose(controller, **args).to_dict()
+        remote = self.remote.diagnose(controller, **args).to_dict()
+
+        for order in (local, remote):
+            assessment = order["affectedServices"][0]["teammateRouteAssessment"]
+            self.assertEqual(assessment["capacitySearch"]["status"], expected_status)
+        self.assertEqual(remote, local)
+
+    def test_excludes_current_path_when_alternative_lacks_capacity(self) -> None:
+        controller = make_controller(reserve_alternative=True)
+
+        self.assert_diagnosis_matches(controller, "NO_PATH")
+
+    def test_honors_search_expansion_budget(self) -> None:
+        controller = make_controller(max_expansions=1)
+
+        self.assert_diagnosis_matches(controller, "SEARCH_LIMITED")
 
 
 if __name__ == "__main__":
