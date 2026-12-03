@@ -367,7 +367,7 @@ class CapacityController:
         *,
         capacity_mode: str = CAPACITY_MODE_UNDIRECTED,
         priority_policy: str = PRIORITY_POLICY_ONLY,
-        transit_node_types: Sequence[str] | None = ("ground",),
+        transit_node_types: Sequence[str] | None = ("ground", "air"),
         max_candidates: int = 3,
         max_expansions: int = 5000,
         max_hops: int = 16,
@@ -416,12 +416,13 @@ class CapacityController:
         node_ids: Sequence[str],
         *,
         shared_slots: set[SlotKey] | None = None,
-    ) -> tuple[int, float, float, float]:
-        """计算某路径切换后的 (超载槽位数, 峰值利用率, 非共用槽位峰值利用率, 累计利用率)。"""
+    ) -> tuple[int, float, float, float, float]:
+        """计算某路径切换后的 (超载槽位数, 峰值利用率, 非共用槽位峰值利用率, 双工峰值利用率, 累计利用率)。"""
         bw = self.services[service_id].requirement.bandwidth_bps
         overloaded = 0
         max_util = 0.0
         non_shared_max_util = 0.0
+        max_duplex_util = 0.0
         sum_util = 0.0
         for slot in self._path_slots(link_ids, node_ids):
             lid = slot[0]
@@ -431,15 +432,23 @@ class CapacityController:
             cap = self.ledger._capacity_budget(link.params.bandwidth_bps)
             used = self.ledger.reserved_on_slot(slot, exclude_service_id=service_id) + bw
             util = (used / cap) if cap > 0 else float("inf")
+            if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL:
+                rev_slot: SlotKey = (lid, slot[2], slot[1])
+                rev_used = self.ledger.reserved_on_slot(rev_slot, exclude_service_id=service_id)
+                duplex_util = ((used + rev_used) / cap) if cap > 0 else float("inf")
+            else:
+                duplex_util = util
             if used > cap:
                 overloaded += 1
             if util > max_util:
                 max_util = util
+            if duplex_util > max_duplex_util:
+                max_duplex_util = duplex_util
             if shared_slots is None or slot not in shared_slots:
                 if util > non_shared_max_util:
                     non_shared_max_util = util
             sum_util += util
-        return overloaded, max_util, non_shared_max_util, sum_util
+        return overloaded, max_util, non_shared_max_util, max_duplex_util, sum_util
 
     def find_paths(self, service_id: str) -> dict[str, Any]:
         """查询业务当前状态、超限项与当前剩余容量下的可行候选（绑定 stateVersion）。"""
@@ -477,7 +486,7 @@ class CapacityController:
         cur_stats = (
             self._path_load_stats(service_id, cur_links, cur_nodes)
             if (cur_links and cur_nodes)
-            else (0, 0.0, 0.0, 0.0)
+            else (0, 0.0, 0.0, 0.0, 0.0)
         )
         selected_candidates = list(search_res.candidates)
         used_delta_relief = False
@@ -513,24 +522,25 @@ class CapacityController:
                 improved = []
                 for cand in relief_res.candidates:
                     ev_c = cand.evaluation
-                    c_over, c_max, c_ns_max, c_sum = self._path_load_stats(
+                    c_over, c_max, c_ns_max, c_dup, c_sum = self._path_load_stats(
                         service_id, ev_c.link_ids, ev_c.node_ids, shared_slots=cur_slots
                     )
                     # 必须严格减少超载槽位数，且所有新引入槽位（非共用）绝不超载（<= 1.0）
                     if c_over < cur_stats[0] and c_ns_max <= 1.0 + 1e-9:
-                        improved.append((c_over, round(c_ns_max, 4), round(c_sum, 4), cand))
+                        improved.append((c_over, round(c_ns_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
                 if improved:
                     improved.sort(
                         key=lambda x: (
                             x[0],
                             x[1],
                             x[2],
-                            x[3].evaluation.metrics.delay_ms if x[3].evaluation.metrics else float("inf"),
-                            len(x[3].evaluation.link_ids),
-                            x[3].evaluation.link_ids,
+                            x[3],
+                            x[4].evaluation.metrics.delay_ms if x[4].evaluation.metrics else float("inf"),
+                            len(x[4].evaluation.link_ids),
+                            x[4].evaluation.link_ids,
                         )
                     )
-                    selected_candidates = [x[3] for x in improved[: self.max_candidates]]
+                    selected_candidates = [x[4] for x in improved[: self.max_candidates]]
                     search_res = SearchResult(
                         status=SEARCH_STATUS_FOUND,
                         candidates=tuple(selected_candidates),
@@ -549,7 +559,7 @@ class CapacityController:
             ranked = []
             for cand in selected_candidates:
                 ev_c = cand.evaluation
-                c_over, c_max, c_ns_max, c_sum = self._path_load_stats(
+                c_over, c_max, c_ns_max, c_dup, c_sum = self._path_load_stats(
                     service_id, ev_c.link_ids, ev_c.node_ids, shared_slots=cur_slots if cur_slots else None
                 )
                 # 若仅因 RX 劣化触发且当前路径本身合法无超载，过滤掉“经过相同高拥塞瓶颈且无明显减压”的无效抖动换路
@@ -563,19 +573,20 @@ class CapacityController:
                 ):
                     if c_max >= cur_stats[1] - 0.02:
                         continue
-                ranked.append((c_over, round(c_max, 4), round(c_sum, 4), cand))
+                ranked.append((c_over, round(c_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
             if ranked:
                 ranked.sort(
                     key=lambda x: (
                         x[0],
                         x[1],
                         x[2],
-                        x[3].evaluation.metrics.delay_ms if x[3].evaluation.metrics else float("inf"),
-                        len(x[3].evaluation.link_ids),
-                        x[3].evaluation.link_ids,
+                        x[3],
+                        x[4].evaluation.metrics.delay_ms if x[4].evaluation.metrics else float("inf"),
+                        len(x[4].evaluation.link_ids),
+                        x[4].evaluation.link_ids,
                     )
                 )
-                selected_candidates = [x[3] for x in ranked[: self.max_candidates]]
+                selected_candidates = [x[4] for x in ranked[: self.max_candidates]]
             elif degraded_path and self.allow_shared_bottleneck_relief:
                 selected_candidates = []
                 search_res = SearchResult(
@@ -713,7 +724,7 @@ class CapacityController:
             cur_nodes = self.active_nodes.get(service_id, ())
             cur_slots = set(self._path_slots(cur_links, cur_nodes)) if (cur_links and cur_nodes) else set()
             cur_over = self._path_load_stats(service_id, cur_links, cur_nodes)[0] if (cur_links and cur_nodes) else 0
-            new_over, _, new_ns_max, _ = self._path_load_stats(
+            new_over, _, new_ns_max, _, _ = self._path_load_stats(
                 service_id, ev.link_ids, ev.node_ids, shared_slots=cur_slots
             )
             if not cur_slots or new_over >= cur_over or new_ns_max > 1.0 + 1e-9:

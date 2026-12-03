@@ -1146,6 +1146,98 @@ class TestM4OnlineAdapter(unittest.TestCase):
                 )
         self.assertEqual(open_mock.call_count, 1)
 
+    def test_ops_diagnose_directional_overload_ignores_reverse_bgv_congestion(self) -> None:
+        """directional 模式下仅反向 BGV 超载时，正向合法的 TSV 不得被 OpsAgent 误判为 CAPACITY_OVERLOAD。"""
+        client = Mock()
+        client.get_topology.return_value = {
+            "nodes": [
+                {"nodeId": "N1", "nodeType": "uav"},
+                {"nodeId": "N2", "nodeType": "ground"},
+            ],
+        }
+        client.get_links.return_value = [
+            {"linkId": "L1", "srcNodeId": "N1", "dstNodeId": "N2", "status": "up", "params": {"bandwidthBps": 10}},
+        ]
+        services = [
+            {"serviceId": "BG0001", "category": "background", "status": "running", "priority": 1,
+             "srcNodeId": "N2", "dstNodeId": "N1", "requirement": {"bandwidthBps": 15}},
+            {"serviceId": "TSV0003", "category": "test", "status": "running", "priority": 5,
+             "srcNodeId": "N1", "dstNodeId": "N2", "requirement": {"bandwidthBps": 6}},
+        ]
+        client.get_services.return_value = services
+        client.get_service_detail.side_effect = lambda sid, *, agent_id: {
+            **next(s for s in services if s["serviceId"] == sid),
+            "path": {"segments": [{"type": "link", "id": "L1"}]},
+        }
+        runner = OnlineClosedLoopRunner(
+            client,
+            RuleDecisionBackend(),
+            config=OnlineRunnerConfig(capacity_mode="directional"),
+        )
+        ctrl = runner.sync_snapshot()
+        wo = runner.ops_agent.diagnose(
+            ctrl, work_order_id="wo-dir", time_sec=1, events=[], target_service_ids=["TSV0003"],
+        )
+        self.assertEqual(len(wo.affected_services), 1)
+        self.assertTrue(wo.affected_services[0]["currentPathValid"])
+        self.assertEqual(wo.affected_services[0]["impactRole"], "HEALTHY_NO_ACTION_NEEDED")
+
+    def test_rx_refresh_never_evicts_non_rx_pending_services_and_caches_bgv_details(self) -> None:
+        """静默 RX 刷新不重拉 BGV 详情、且不会误删因容量超载排队的非 RX 待办业务。"""
+        client = Mock()
+        client.poll_events.side_effect = [
+            {"events": []},
+            {"events": []},
+            {"events": [{"eventId": "EVT1", "type": "link_param_change", "tsUs": 2000, "payload": {"linkId": "L1"}}]},
+        ]
+        client.get_topology.return_value = {
+            "nodes": [
+                {"nodeId": "N1", "nodeType": "uav"},
+                {"nodeId": "N2", "nodeType": "ground"},
+            ],
+        }
+        client.get_links.return_value = [
+            {"linkId": "L1", "srcNodeId": "N1", "dstNodeId": "N2", "status": "up", "params": {"bandwidthBps": 20}},
+        ]
+        services = [
+            {"serviceId": "BG0001", "category": "background", "status": "running", "priority": 1,
+             "srcNodeId": "N1", "dstNodeId": "N2", "requirement": {"bandwidthBps": 5}},
+            {"serviceId": "TSV0010", "category": "test", "status": "running", "priority": 6,
+             "srcNodeId": "N1", "dstNodeId": "N2", "requirement": {"bandwidthBps": 5}},
+        ]
+        client.get_services.return_value = services
+        client.get_service_detail.side_effect = lambda sid, *, agent_id: {
+            **next(s for s in services if s["serviceId"] == sid),
+            "path": {"segments": [{"type": "link", "id": "L1"}]},
+        }
+        runner = OnlineClosedLoopRunner(
+            client,
+            RuleDecisionBackend(),
+            config=OnlineRunnerConfig(
+                capacity_mode="directional",
+                enable_rx_trigger=True,
+                rx_check_interval_sec=10.0,
+                congestion_relief=True,
+            ),
+        )
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=0.0) as clock:
+            runner.run_once(tick_idx=1)
+            # 初始全量快照：BG0001 + TSV0010 = 2 次 detail
+            self.assertEqual(client.get_service_detail.call_count, 2)
+            # 模拟 TSV0010 因非 RX（容量超载）在 _pending_services 排队，同时曾进入 _pending_rx
+            runner._pending_services.add("TSV0010")
+            runner._pending_rx["TSV0010"] = ["RX_DELAY"]
+            clock.return_value = 12.0
+            r2 = runner.run_once(tick_idx=2)
+            # 静默 RX 刷新：复用 BG0001 缓存，仅拉 TSV0010（+1 次 = 3 次），且 TSV0010 不被误删！
+            self.assertEqual(client.get_service_detail.call_count, 3)
+            self.assertTrue(r2["acted"])
+            self.assertEqual(r2["targetServiceIds"], ["TSV0010"])
+            # 有链路参数事件到达时：必须全量刷新 BG0001 + TSV0010（+2 次 = 5 次）
+            clock.return_value = 15.0
+            runner.run_once(tick_idx=3)
+            self.assertEqual(client.get_service_detail.call_count, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

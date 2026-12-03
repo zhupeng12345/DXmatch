@@ -579,14 +579,17 @@ class OnlineClosedLoopRunner:
         self._rx_windows: dict[str, tuple[tuple[str, ...], int]] = {}
         self._last_reroute_at: dict[str, float] = {}
         self._last_defer_at: dict[str, float] = {}
+        self._last_observed_paths: dict[str, tuple[str, ...]] = {}
+        self._bgv_detail_cache: dict[str, dict[str, Any]] = {}
         self._pending_services: set[str] = set()
+        self._pending_rx_only: set[str] = set()
         self._pending_topology_events: dict[str, list[ScriptEvent]] = {}
         self._pending_rx: dict[str, list[str]] = {}
         self._pending_path: dict[str, Any] | None = None
         self._buffered_events: list[dict[str, Any]] = []
         self._snapshot_required = False
 
-    def sync_snapshot(self) -> CapacityController:
+    def sync_snapshot(self, *, refresh_background: bool = True) -> CapacityController:
         """从官方仿真平台拉取最新全量拓扑、链路参数与活跃业务状态，重建内存 CapacityController。"""
         topo = self.client.get_topology(agent_id=self.ops_agent.agent_id)
         links_raw = self.client.get_links(agent_id=self.ops_agent.agent_id)
@@ -606,20 +609,44 @@ class OnlineClosedLoopRunner:
         service_actuals: dict[str, dict[str, Any]] = {}
 
         service_status = {str(item["serviceId"]): str(item.get("status") or "running") for item in services_raw}
+        service_cats = {str(item["serviceId"]): _infer_service_category(item) for item in services_raw}
         active_ids = [sid for sid, status in service_status.items() if status not in {"stopped", "finished"}]
-        if self.config.parallel_service_details and len(active_ids) > 1:
-            workers = max(2, min(self.config.detail_workers, len(active_ids)))
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                details = list(executor.map(self._read_service_detail, active_ids))
+        for stale_sid in list(self._bgv_detail_cache):
+            if stale_sid not in service_status or service_status[stale_sid] in {"stopped", "finished"}:
+                self._bgv_detail_cache.pop(stale_sid, None)
+
+        if refresh_background:
+            fetch_ids = list(active_ids)
         else:
-            details = map(self._read_service_detail, active_ids)
-        for sid, detail in zip(active_ids, details, strict=True):
+            fetch_ids = [
+                sid for sid in active_ids
+                if service_cats.get(sid) != "background" or sid not in self._bgv_detail_cache
+            ]
+
+        fetched_map: dict[str, dict[str, Any] | None] = {}
+        if self.config.parallel_service_details and len(fetch_ids) > 1:
+            workers = max(2, min(self.config.detail_workers, len(fetch_ids)))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                fetched_list = list(executor.map(self._read_service_detail, fetch_ids))
+            fetched_map = dict(zip(fetch_ids, fetched_list, strict=True))
+        else:
+            for sid in fetch_ids:
+                fetched_map[sid] = self._read_service_detail(sid)
+
+        for sid in active_ids:
+            if sid in fetched_map:
+                detail = fetched_map[sid]
+                if detail is not None and service_cats.get(sid) == "background":
+                    self._bgv_detail_cache[sid] = detail
+            else:
+                detail = self._bgv_detail_cache.get(sid)
             if detail is None:
                 service_status[sid] = "finished"
                 continue
             status = str(detail.get("status") or service_status[sid])
             service_status[sid] = status
             if status in {"stopped", "finished"}:
+                self._bgv_detail_cache.pop(sid, None)
                 continue
             svc = _parse_online_service(detail)
             services_map[sid] = svc
@@ -768,6 +795,17 @@ class OnlineClosedLoopRunner:
         for sid in managed_sids:
             svc = ctrl.services[sid]
             cur_links = ctrl.active_paths.get(sid)
+            prev_links = self._last_observed_paths.get(sid)
+            path_drifted = (
+                self.config.congestion_relief
+                and prev_links is not None
+                and cur_links is not None
+                and cur_links != prev_links
+            )
+            if cur_links is not None:
+                self._last_observed_paths[sid] = cur_links
+            if path_drifted:
+                self._last_defer_at.pop(sid, None)
 
             if cur_links is None:
                 if is_initial_tick or sid in newly_added or sid in changed_services or has_recovery:
@@ -777,7 +815,7 @@ class OnlineClosedLoopRunner:
             # 健康路径由快照直接核验，正常状态变更不要求模型重复确认。
             ev = evaluate_path(ctrl.graph, svc, cur_links, require_simple=True)
             if not ev.passed:
-                if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
+                if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added or path_drifted:
                     targets.add(sid)
                 rx_degraded.pop(sid, None)
                 continue
@@ -793,11 +831,12 @@ class OnlineClosedLoopRunner:
                     can_retry = (
                         has_recovery
                         or touches_changed
+                        or path_drifted
                         or sid in changed_services
                         or sid in newly_added
                         or (defer_elapsed >= self.config.defer_cooldown_sec and reroute_elapsed >= self.config.rx_reroute_cooldown_sec)
                     )
-                    if can_retry and (is_initial_tick or has_recovery or touches_changed or sid in changed_services or sid in newly_added or check_rx):
+                    if can_retry and (is_initial_tick or has_recovery or touches_changed or path_drifted or sid in changed_services or sid in newly_added or check_rx):
                         targets.add(sid)
                 elif is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
                     targets.add(sid)
@@ -928,6 +967,7 @@ class OnlineClosedLoopRunner:
         confirmed = actual_links == submission["linkIds"] and matching_id
         if confirmed:
             self._last_reroute_at[sid] = time.monotonic()
+            self._last_observed_paths[sid] = tuple(actual_links)
             self._rx_windows.pop(sid, None)
         return {
             "status": "confirmed" if confirmed else "mismatch",
@@ -999,7 +1039,8 @@ class OnlineClosedLoopRunner:
                 self.since_ts_us = max(self.since_ts_us, next_cursor)
                 return record
 
-            ctrl = self.sync_snapshot() if needs_snapshot else self.controller
+            refresh_bg = bool(raw_events) or is_initial_tick or self._snapshot_required or not self._bgv_detail_cache
+            ctrl = self.sync_snapshot(refresh_background=refresh_bg) if needs_snapshot else self.controller
         except SimulatorAPIError as exc:
             if exc.code not in SIMULATION_WAIT_CODES:
                 raise
@@ -1013,16 +1054,22 @@ class OnlineClosedLoopRunner:
         target_sids, newly_added, rx_degraded = self._select_target_services(
             ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
         )
+        rx_only_new = set(rx_degraded.keys())
+        non_rx_new = set(target_sids) - rx_only_new
         if check_rx:
             self._last_rx_check_at = time.monotonic()
-            self._pending_services.difference_update(self._pending_rx.keys() - set(target_sids))
+            stale_rx = self._pending_rx_only - set(target_sids)
+            self._pending_services.difference_update(stale_rx)
+            self._pending_rx_only.difference_update(stale_rx)
             self._pending_rx.clear()
         self._pending_rx.update(rx_degraded)
+        self._pending_rx_only = (self._pending_rx_only | rx_only_new) - non_rx_new
 
         target_ids = (self._pending_services | set(target_sids)).intersection(ctrl.services)
         self._pending_services.clear()
 
         if not target_ids:
+            self._pending_rx_only.clear()
             self._pending_topology_events.clear()
             return record
 
@@ -1153,6 +1200,7 @@ class OnlineClosedLoopRunner:
                 break
 
         self._pending_services.update(pending)
+        self._pending_rx_only.intersection_update(self._pending_services)
         self._pending_topology_events = {
             sid: events for sid, events in self._pending_topology_events.items() if sid in self._pending_services
         }

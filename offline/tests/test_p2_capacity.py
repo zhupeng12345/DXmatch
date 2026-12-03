@@ -421,6 +421,30 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         second_fp = relief_ctrl.find_paths("TSV1")
         self.assertEqual(second_fp["candidates"], [])
 
+    def test_air_relay_node_allowed_in_default_transit_types(self) -> None:
+        """默认中转节点类型必须包含 air（空中通信中继），防止地面断链或拥塞时漏掉空基逃生通道。"""
+        nodes = {
+            "U1": Node("U1", "源", "uav", "10.0.0.1", "255.255.0.0", Position(0.0, 0.0)),
+            "AIR1": Node("AIR1", "空中中继", "air", "10.0.2.1", "255.255.0.0", Position(1500.0, 500.0)),
+            "U2": Node("U2", "宿", "uav", "10.0.0.2", "255.255.0.0", Position(3000.0, 0.0)),
+        }
+        links = {
+            "L_A1": Link("L_A1", "microwave", "U1", "AIR1", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_A2": Link("L_A2", "microwave", "AIR1", "U2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+        }
+        services = {"TSV1": _make_service("TSV1", "U1", "U2", 5_000_000, priority=6)}
+        ctrl = CapacityController(
+            NetworkGraph("air_relay", {"w": 4000.0, "h": 4000.0}, nodes, links),
+            services,
+            capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+        )
+        self.assertIn("air", ctrl.transit_node_types)
+        fp = ctrl.find_paths("TSV1")
+        self.assertEqual(len(fp["candidates"]), 1)
+        self.assertEqual(fp["candidates"][0]["linkIds"], ["L_A1", "L_A2"])
+        res = ctrl.apply_path("TSV1", fp["candidates"][0]["candidateId"], "req-air-1")
+        self.assertTrue(res["accepted"])
+
 
 if __name__ == "__main__":
     unittest.main()

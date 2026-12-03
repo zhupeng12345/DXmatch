@@ -156,7 +156,8 @@ class OpsAgent:
             key=lambda sid: service_priority_key(controller.services[sid], controller.priority_policy),
         )
 
-        overloaded_links = {slot["linkId"] for slot in controller.ledger.find_overloaded_slots(controller.graph)}
+        overloaded_slots = controller.ledger.find_overloaded_slots(controller.graph)
+        overloaded_service_ids = {s for slot in overloaded_slots for s in slot["serviceIds"]}
 
         affected: list[dict[str, Any]] = []
         for sid in ordered_sids:
@@ -169,7 +170,7 @@ class OpsAgent:
             cur_links = controller.active_paths.get(sid)
             if cur_links:
                 ev = evaluate_path(controller.graph, svc, cur_links, require_simple=True)
-                touches_overloaded = any(lid in overloaded_links for lid in cur_links)
+                touches_overloaded = sid in overloaded_service_ids
                 cur_valid = ev.passed and not touches_overloaded
                 failure_reasons = list(ev.failure_reasons())
                 if touches_overloaded:
