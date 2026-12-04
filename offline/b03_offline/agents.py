@@ -104,8 +104,42 @@ SYSTEM_PROMPT = (
     "3. 其余情况（旧路失效、新接入或待恢复），先调用 find_paths(service_id)；"
     "拿到返回结果后，若 searchStatus='FOUND'，取 candidates[0] 的真实 candidateId 调用 apply_path（request_id 简短即可，如 req-1）；"
     "若遇到 stale_candidate，重新调用 find_paths 刷新候选再提交；若返回 NO_PATH 或 SEARCH_LIMITED，调用 defer_service。\n"
-    "4. 禁止编造未返回的 candidateId。全部业务处置完成后用一句话总结结束。"
+    "4. 禁止编造 candidateId。每条业务必须成功调用 apply_path、keep_path 或 defer_service 才算处理完毕。"
+    "不得用文字代替工具。全部处置完成后用一句话总结。"
 )
+
+
+def _model_work_order(work_order: A2AWorkOrder) -> dict[str, Any]:
+    services = []
+    for item in work_order.affected_services:
+        service = {
+            key: item[key] for key in ("serviceId", "priority", "endpointOffline", "currentPathValid")
+        }
+        service["failureReasons"] = [reason.split(":", 1)[0] for reason in item.get("failureReasons", ())]
+        if assessment := item.get("teammateRouteAssessment"):
+            service["capacitySearch"] = assessment["capacitySearch"]["status"]
+        services.append(service)
+    return {
+        "workOrderId": work_order.work_order_id,
+        "affectedServices": services,
+    }
+
+
+def _model_tool_result(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name == "find_paths" and result.get("ok"):
+        return {
+            "ok": True,
+            "serviceId": result["serviceId"],
+            "searchStatus": result["searchStatus"],
+            "candidates": [
+                {key: candidate[key] for key in ("candidateId", "linkIds")}
+                for candidate in result["candidates"]
+            ],
+        }
+    return {
+        key: value for key, value in result.items()
+        if key in {"ok", "accepted", "serviceId", "action", "error"}
+    }
 
 
 @dataclass(frozen=True)
@@ -156,7 +190,8 @@ class OpsAgent:
             key=lambda sid: service_priority_key(controller.services[sid], controller.priority_policy),
         )
 
-        overloaded_links = {slot["linkId"] for slot in controller.ledger.find_overloaded_slots(controller.graph)}
+        overloaded_slots = controller.ledger.find_overloaded_slots(controller.graph)
+        overloaded_service_ids = {s for slot in overloaded_slots for s in slot["serviceIds"]}
 
         affected: list[dict[str, Any]] = []
         for sid in ordered_sids:
@@ -169,7 +204,7 @@ class OpsAgent:
             cur_links = controller.active_paths.get(sid)
             if cur_links:
                 ev = evaluate_path(controller.graph, svc, cur_links, require_simple=True)
-                touches_overloaded = any(lid in overloaded_links for lid in cur_links)
+                touches_overloaded = sid in overloaded_service_ids
                 cur_valid = ev.passed and not touches_overloaded
                 failure_reasons = list(ev.failure_reasons())
                 if touches_overloaded:
@@ -275,16 +310,18 @@ class AgentToolRuntime:
                     }
                 else:
                     ev = evaluate_path(self.controller.graph, self.controller.services[sid], cur_links)
-                    overloaded = {
-                        s["linkId"] for s in self.controller.ledger.find_overloaded_slots(self.controller.graph)
-                    }
-                    if not ev.passed or any(lid in overloaded for lid in cur_links):
+                    overloaded = any(
+                        sid in slot["serviceIds"]
+                        for slot in self.controller.ledger.find_overloaded_slots(self.controller.graph)
+                    )
+                    rx_degraded = self.controller.rx_degraded_paths.get(sid) == cur_links
+                    if not ev.passed or overloaded or rx_degraded:
                         illegal_attempt = True
                         result = {
                             "accepted": False,
                             "error": "CURRENT_PATH_INVALID",
                             "failureReasons": ev.failure_reasons(),
-                            "message": f"拒绝 keep_path：业务 {sid} 当前路径已失效或超载，必须换路或暂缓",
+                            "message": f"拒绝 keep_path：业务 {sid} 当前路径失效、超载或接收异常，必须换路或暂缓",
                         }
                     else:
                         self.decisions[sid] = {
@@ -463,14 +500,17 @@ def _extract_fallback_tool_calls(content: str) -> list[tuple[str, dict[str, Any]
 
 
 def _urlopen_no_local_proxy(req: urllib.request.Request, *, timeout: float):
-    """对回环与私网地址（127.x / localhost / 10.x / 172.16-31.x / 192.168.x）绕过环境变量 HTTP 代理。"""
-    host = urllib.parse.urlparse(req.full_url).hostname or ""
+    """对回环、私网与容器内部地址（含 host.containers.internal / host.docker.internal）绕过环境变量 HTTP 代理。"""
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
     is_private = (
-        host in {"localhost", "127.0.0.1", "::1"}
+        host in {"localhost", "127.0.0.1", "::1", "host.containers.internal", "host.docker.internal"}
         or host.startswith("127.")
         or host.startswith("10.")
         or host.startswith("192.168.")
         or any(host.startswith(f"172.{i}.") for i in range(16, 32))
+        or host.endswith(".internal")
+        or host.endswith(".local")
+        or (bool(host) and "." not in host and ":" not in host)
     )
     if is_private:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -495,6 +535,7 @@ class OpenAICompatibleLLMBackend:
         retry_backoff_sec: float = 0.25,
         max_rounds: int = 12,
         temperature: float = 0.0,
+        stop_after_decisions: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -506,6 +547,7 @@ class OpenAICompatibleLLMBackend:
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self.max_rounds = max_rounds
         self.temperature = temperature
+        self.stop_after_decisions = stop_after_decisions
 
     def _chat_completion(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
@@ -558,7 +600,7 @@ class OpenAICompatibleLLMBackend:
                 "role": "user",
                 "content": (
                     "请处理以下来自运维智能体的 A2A 工单，按优先级逐条调用工具完成处置：\n"
-                    + json.dumps(work_order.to_dict(), ensure_ascii=False, indent=2)
+                    + json.dumps(_model_work_order(work_order), ensure_ascii=False, separators=(",", ":"))
                 ),
             },
         ]
@@ -569,9 +611,13 @@ class OpenAICompatibleLLMBackend:
         total_tokens = 0
         final_message = ""
         error_msg: str | None = None
+        required_services = {item["serviceId"] for item in work_order.affected_services}
 
         try:
             for round_idx in range(self.max_rounds):
+                if self.stop_after_decisions and required_services and required_services <= runtime.decisions.keys():
+                    # The online runner uses the tool decisions to submit paths.
+                    break
                 if (
                     self.total_timeout_sec is not None
                     and (time.perf_counter() - t0) >= self.total_timeout_sec
@@ -610,7 +656,10 @@ class OpenAICompatibleLLMBackend:
                                 "role": "tool",
                                 "tool_call_id": tc_id,
                                 "name": fn_name,
-                                "content": json.dumps(tool_result, ensure_ascii=False),
+                                "content": json.dumps(
+                                    _model_tool_result(fn_name, tool_result),
+                                    ensure_ascii=False, separators=(",", ":"),
+                                ),
                             }
                         )
                     continue
@@ -621,14 +670,15 @@ class OpenAICompatibleLLMBackend:
                     messages.append({"role": "assistant", "content": content})
                     fb_results = []
                     for fn_name, args in fallback_calls:
+                        result = runtime.execute_tool(fn_name, args)
                         fb_results.append(
-                            {"tool": fn_name, "result": runtime.execute_tool(fn_name, args)}
+                            {"tool": fn_name, "result": _model_tool_result(fn_name, result)}
                         )
                     messages.append(
                         {
                             "role": "user",
                             "content": "工具执行结果如下，请继续处理未完成业务或给出最终总结：\n"
-                            + json.dumps(fb_results, ensure_ascii=False),
+                            + json.dumps(fb_results, ensure_ascii=False, separators=(",", ":")),
                         }
                     )
                     continue

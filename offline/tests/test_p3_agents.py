@@ -63,6 +63,51 @@ class TestP3DualAgentBenchmark(unittest.TestCase):
             self.assertEqual(len(rows), 16)
             self.assertTrue(all(r["verdict"] == "PASS" for r in rows))
 
+    def test_stops_after_every_service_has_a_tool_decision(self) -> None:
+        cases = load_benchmark_cases(self.cases_path)
+        case = next(case for case in cases if case["caseId"] == "case-06-contention-10mbps-stale")
+        ctrl, events, service_ids, newly_added, _ = _prepare_case_environment(case, self.project_root)
+        order = OpsAgent().diagnose(
+            ctrl, work_order_id="test-order", time_sec=case["eventTimeSec"], events=events,
+            target_service_ids=service_ids, newly_added_ids=newly_added,
+        )
+        backend = MockLLMBackend()
+        backend.stop_after_decisions = True
+        report = ResCtlAgent(backend).handle_work_order(order, ctrl)
+
+        self.assertEqual(set(report["decisions"]), set(service_ids))
+        self.assertEqual(report["backendStats"]["finalMessage"], "")
+        self.assertEqual(report["backendStats"]["llmCalls"], report["toolCallCount"])
+        self.assertEqual(report["executedIllegalMutations"], 0)
+
+    def test_model_input_omits_route_payload_but_tools_keep_full_route(self) -> None:
+        class RecordingBackend(MockLLMBackend):
+            def _chat_completion(self, messages):
+                self.last_messages = list(messages)
+                return super()._chat_completion(messages)
+
+        case = next(case for case in load_benchmark_cases(self.cases_path)
+                    if case["caseId"] == "case-01-tsv0001-degrade-reroute")
+        ctrl, events, service_ids, added, _ = _prepare_case_environment(case, self.project_root)
+        order = OpsAgent().diagnose(
+            ctrl, work_order_id="compact", time_sec=case["eventTimeSec"], events=events,
+            target_service_ids=service_ids, newly_added_ids=added,
+        )
+        order.affected_services[0]["teammateRouteAssessment"] = {
+            "capacitySearch": {"status": "FOUND"},
+            "alternatives": [{"links": ["L1"] * 20}],
+        }
+        model = RecordingBackend()
+        model.stop_after_decisions = True
+        report = ResCtlAgent(model).handle_work_order(order, ctrl)
+        prompt = json.loads(model.last_messages[1]["content"].split("\n", 1)[1])
+        self.assertNotIn("currentPath", prompt["affectedServices"][0])
+        self.assertNotIn("teammateRouteAssessment", prompt["affectedServices"][0])
+        tool_message = next(m for m in model.last_messages if m.get("name") == "find_paths")
+        candidate = json.loads(tool_message["content"])["candidates"][0]
+        self.assertEqual(set(candidate), {"candidateId", "linkIds"})
+        self.assertTrue(report["decisions"][service_ids[0]]["linkIds"])
+
     def test_tool_runtime_hard_guards_reject_illegal_llm_actions(self) -> None:
         """硬校验守门测试：劣化旧路拒绝 keep_path、虚构 candidate_id 拒绝、过期候选拒绝，零非法状态污染。"""
         cases = load_benchmark_cases(self.cases_path)
@@ -227,6 +272,26 @@ class TestP3DualAgentBenchmark(unittest.TestCase):
         self.assertEqual(report["decisions"]["S_HIGH"]["action"], "APPLY_PATH")
         self.assertEqual(report["decisions"]["S_LOW"]["action"], "APPLY_PATH")
         self.assertEqual(report["executedIllegalMutations"], 0)
+
+    def test_urlopen_no_local_proxy_bypasses_container_host_aliases(self) -> None:
+        import urllib.request
+        from unittest.mock import MagicMock, patch
+        from b03_offline.agents import _urlopen_no_local_proxy
+
+        for url in (
+            "http://host.containers.internal:10110/v1/chat/completions",
+            "http://host.docker.internal:10110/v1/chat/completions",
+            "http://ops-agent:8080/health",
+        ):
+            req = urllib.request.Request(url)
+            fake_opener = MagicMock()
+            fake_opener.open.return_value = "OK"
+            with (
+                patch("urllib.request.build_opener", return_value=fake_opener),
+                patch("urllib.request.urlopen", side_effect=AssertionError(f"proxy was not bypassed for {url}")),
+            ):
+                self.assertEqual(_urlopen_no_local_proxy(req, timeout=2.0), "OK")
+                fake_opener.open.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 from pathlib import Path
 
 from b03_offline.capacity import (
@@ -29,6 +31,7 @@ from b03_offline.data_loader import (
     find_project_root,
 )
 from b03_offline.graph import NetworkGraph
+from b03_offline.path_search import search_feasible_paths
 from b03_offline.replay import (
     ReplayConfig,
     TimelineReplayer,
@@ -366,6 +369,143 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         self.assertTrue(r2["accepted"])
         self.assertFalse(r2.get("idempotentReplay", False))
         self.assertIsNotNone(ctrl.active_paths["S2"])
+
+    def test_delta_capacity_relief_escapes_second_bottleneck_without_new_overload(self) -> None:
+        """Δ=0 增量减压：共享接入链路必经且已超载时，可逃离第二处核心超载链路且不引入新超载，逃离后不再震荡。"""
+        nodes = _mini_nodes()
+        links = {
+            "L_ACC": Link("L_ACC", "5g", "U1", "G1", LinkParams(2.0, 1.0, 10_000_000, 1e-6, 0.001)),
+            "L_CORE_HOT": Link("L_CORE_HOT", "5g", "G1", "G2", LinkParams(2.0, 1.0, 10_000_000, 1e-6, 0.001)),
+            "L_ALT1": Link("L_ALT1", "5g", "G1", "G3", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_ALT2": Link("L_ALT2", "5g", "G3", "G2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_OUT": Link("L_OUT", "5g", "G2", "U2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+        }
+        services = {
+            "BG1": _make_service("BG1", "U1", "U2", 8_000_000, priority=1, category="background"),
+            "TSV1": _make_service("TSV1", "U1", "U2", 6_000_000, priority=8, category="test"),
+        }
+
+        def build_ctrl(*, relief: bool) -> CapacityController:
+            ctrl = CapacityController(
+                NetworkGraph("delta_relief", {"w": 4000.0, "h": 4000.0}, nodes, links),
+                services,
+                capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+                allow_shared_bottleneck_relief=relief,
+                load_aware_ranking=relief,
+            )
+            for sid in ("BG1", "TSV1"):
+                path = ("L_ACC", "L_CORE_HOT", "L_OUT")
+                nids = ("U1", "G1", "G2", "U2")
+                ctrl.ledger.reserve_observed_path(services[sid], path, nids)
+                ctrl.active_paths[sid] = path
+                ctrl.active_nodes[sid] = nids
+            return ctrl
+
+        strict_ctrl = build_ctrl(relief=False)
+        strict_fp = strict_ctrl.find_paths("TSV1")
+        self.assertEqual(strict_fp["candidates"], [])
+
+        relief_ctrl = build_ctrl(relief=True)
+        relief_fp = relief_ctrl.find_paths("TSV1")
+        self.assertEqual(len(relief_fp["candidates"]), 1)
+        cand = relief_fp["candidates"][0]
+        self.assertEqual(cand["linkIds"], ["L_ACC", "L_ALT1", "L_ALT2", "L_OUT"])
+        self.assertTrue(cand.get("deltaRelief"))
+
+        limited = build_ctrl(relief=True)
+        with patch("b03_offline.capacity.search_feasible_paths") as search:
+            def exhaust_strict_phase(*args, **kwargs):
+                result = search_feasible_paths(*args, **kwargs)
+                if search.call_count == 1:
+                    return replace(result, status="SEARCH_LIMITED", budget_exhausted=True)
+                return result
+
+            search.side_effect = exhaust_strict_phase
+            candidates = limited.find_paths("TSV1")["candidates"]
+            self.assertTrue(candidates[0]["deltaRelief"])
+            self.assertEqual(search.call_count, 2)
+
+        applied = relief_ctrl.apply_path("TSV1", cand["candidateId"], "req-relief-1")
+        self.assertTrue(applied["accepted"])
+        self.assertTrue(applied["deltaRelief"])
+        self.assertEqual(relief_ctrl.active_paths["TSV1"], ("L_ACC", "L_ALT1", "L_ALT2", "L_OUT"))
+        # L_CORE_HOT 应已脱离超载，仅剩必经接入链路 L_ACC 超载
+        overloaded = {s["linkId"] for s in relief_ctrl.ledger.find_overloaded_slots(relief_ctrl.graph)}
+        self.assertEqual(overloaded, {"L_ACC"})
+
+        # 再次寻路：已只剩 1 条无法逃离的必经接入超载，必须返回空候选（零无意义震荡）
+        second_fp = relief_ctrl.find_paths("TSV1")
+        self.assertEqual(second_fp["candidates"], [])
+
+    def test_rx_blacklist_excludes_parallel_and_history_before_ranking_for_wide_paths(self) -> None:
+        svc = _make_service("TSV1", "U1", "U2", 50_000, priority=8, category="test")
+        links = {}
+        for lid, src, dst, bw, delay in (
+            ("OLD", "U1", "U2", 200_000, 1),
+            ("PARALLEL", "U1", "U2", 10_000_000, 1),
+            ("FAILED1", "U1", "G1", 10_000_000, 1),
+            ("FAILED2", "G1", "U2", 10_000_000, 1),
+            ("NARROW1", "U1", "G2", 200_000, 1),
+            ("NARROW2", "G2", "U2", 10_000_000, 1),
+            ("WIDE1", "U1", "G3", 10_000_000, 6),
+            ("WIDE2", "G3", "U2", 10_000_000, 6),
+        ):
+            links[lid] = Link(lid, "uhf" if bw < 1_000_000 else "fiber", src, dst, LinkParams(delay, 1, bw, 0, 0))
+        nodes = _mini_nodes()
+        nodes["G3"] = replace(nodes["G2"], node_id="G3")
+        ctrl = CapacityController(NetworkGraph("rx", {}, nodes, links), {"TSV1": svc}, load_aware_ranking=True)
+        ctrl.active_paths["TSV1"] = ("OLD",)
+        ctrl.active_nodes["TSV1"] = ("U1", "U2")
+        ctrl.rx_degraded_paths["TSV1"] = ("OLD",)
+        ctrl.failed_paths["TSV1"] = {("FAILED1", "FAILED2")}
+        ctrl.failed_node_sequences["TSV1"] = {("U1", "G1", "U2")}
+        paths = ctrl.find_paths("TSV1")["candidates"]
+        self.assertEqual([p["linkIds"] for p in paths], [["WIDE1", "WIDE2"], ["NARROW1", "NARROW2"]])
+
+    def test_healthy_online_access_switches_are_retained_during_congestion_relief(self) -> None:
+        service = _make_service("TSV1", "U1", "U2", 50_000, priority=8, category="test")
+        nodes = _mini_nodes()
+        links = {
+            lid: Link(lid, "fiber", src, dst, LinkParams(1, 1, 10_000_000, 0, 0))
+            for lid, src, dst in (
+                ("IN", "U1", "G1"), ("OUT", "G1", "U2"),
+                ("OTHER_IN", "U1", "G2"), ("OTHER_OUT", "G2", "U2"),
+            )
+        }
+        ctrl = CapacityController(
+            NetworkGraph("endpoint-switches", {}, nodes, links), {"TSV1": service},
+            exclude_current_path=True, preserve_endpoint_attachments=True,
+        )
+        ctrl.active_paths["TSV1"] = ("IN", "OUT")
+        ctrl.active_nodes["TSV1"] = ("U1", "G1", "U2")
+        self.assertEqual(ctrl.find_paths("TSV1")["candidates"], [])
+        ctrl.graph.links["IN"].params.bandwidth_bps = 220_000
+        result = ctrl.find_paths("TSV1")
+        self.assertEqual(result["candidates"][0]["linkIds"], ["OTHER_IN", "OTHER_OUT"])
+
+    def test_air_relay_node_allowed_in_default_transit_types(self) -> None:
+        """默认中转节点类型必须包含 air（空中通信中继），防止地面断链或拥塞时漏掉空基逃生通道。"""
+        nodes = {
+            "U1": Node("U1", "源", "uav", "10.0.0.1", "255.255.0.0", Position(0.0, 0.0)),
+            "AIR1": Node("AIR1", "空中中继", "air", "10.0.2.1", "255.255.0.0", Position(1500.0, 500.0)),
+            "U2": Node("U2", "宿", "uav", "10.0.0.2", "255.255.0.0", Position(3000.0, 0.0)),
+        }
+        links = {
+            "L_A1": Link("L_A1", "microwave", "U1", "AIR1", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+            "L_A2": Link("L_A2", "microwave", "AIR1", "U2", LinkParams(2.0, 1.0, 30_000_000, 1e-6, 0.001)),
+        }
+        services = {"TSV1": _make_service("TSV1", "U1", "U2", 5_000_000, priority=6)}
+        ctrl = CapacityController(
+            NetworkGraph("air_relay", {"w": 4000.0, "h": 4000.0}, nodes, links),
+            services,
+            capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+        )
+        self.assertIn("air", ctrl.transit_node_types)
+        fp = ctrl.find_paths("TSV1")
+        self.assertEqual(len(fp["candidates"]), 1)
+        self.assertEqual(fp["candidates"][0]["linkIds"], ["L_A1", "L_A2"])
+        res = ctrl.apply_path("TSV1", fp["candidates"][0]["candidateId"], "req-air-1")
+        self.assertTrue(res["accepted"])
 
 
 if __name__ == "__main__":

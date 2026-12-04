@@ -1,10 +1,20 @@
 # B03 团队任务大纲与分支协作手册
 
-这份文档用来统一全队节奏：**谁做什么、开什么分支、先做基础闭环还是后做优化、改完怎么和 `main` 同步**，全部写在这里。
+这份文档用来统一全队节奏：**当前版本在哪、谁做什么、如何复核改动、怎样同步 Git**。历史阶段和旧部署命令留作追溯，当前执行状态以本文最上方为准。
+
+## 当前进度（2026-12-04）
+
+- **GitHub**：P0 代码、单测、队友任务单和离线证据包已推送至 `docs/update-ops-status`。P0 实现提交 `c7383c9`，公开文档已同步最新实验状态。
+- **验证**：全量单测 `81/81` 通过。`sce20261031-conf01/sce05/script-01` 的 1800 秒运行完成，实例 `20261204-114928`。真实 `0.5B-SFT-v2` 工单 prompt 均值 `1546.52`、最大 `2320` tokens，0 次规则兜底、0 次非法变更；八条重点业务均确认过首次换路。
+- **评分**：本地隔离 `11010` 评测客观参考分 `76.773744/100`，任务为 `reference` 且 `publishable=false`。10/10 计分事件被感知，但只有 1/10 形成正式事件关联提交；另有 173 秒拓扑快照缺口、issue 拒绝/耗时及首次调度偏晚问题。`78.221497` 来自不同且规模小七倍的场景，不作为直接 A/B。
+- **Ops 队友**：复核 10 个计分事件与工单/正式提交的关联，解释 5 条未进工单的初始 TSV，并定位拓扑快照缺口。
+- **ResCtl 队友**：针对长期 DEFER、候选可行性、平台拒绝和提交确认耗时做确定性离线复盘，统计八条重点业务的首次处置时刻。
+- **总负责人**：审阅两边结果，合并后运行真实 0.5B 同场景离线回归，再决定是否进行新一轮 `11010` 复测、构建线上镜像或启动 SFT-v3。
+- **共享入口**：[队友任务单](offline/docs/TEAMMATE_P0_OPTIMIZATION_BRIEF_20261204.md)、[可共享证据包](offline/reports/p0_sce05_20261204/README.md)、[最新实验报告](offline/docs/experiment_report.md)。
 
 ---
 
-## 一、总进度总览
+## 一、历史阶段总览（截至 2026-12-01）
 
 2026-11-30 已跑通官方 Docker 的 RX 收包、路径下发和 10010 本地评估。完成同脚本的控制组、共享容量调优组和分方向调优组。共享组本次受理 3/3、规则兜底 0、非法尝试 0，故障后 RX 样本达标率 24.33%。部署审阅包采用共享容量、3% 余量、测试业务优先和 RX 双窗触发。数据见 [在线对照汇总](offline/reports/b03_official_ab_20261130.json) 与 [实验结果分析报告](offline/docs/experiment_report.md)。
 
@@ -22,21 +32,32 @@
 
 ---
 
-## 下一阶段执行计划
+## 当前阶段执行计划
+
+P0 五项改造已经完成并通过全量单测，完整同场景仿真与本地隔离评分也已完成。当前工作从“跑首轮基线”转为“两位队友基于相同证据分别优化 Ops 和 ResCtl”。不要照抄后面的历史短测命令作为本轮任务，也不要将本地参考分称为正式成绩。
+
+### 当前验收顺序
+
+1. 两位队友分别在独立分支分析提交的轨迹和评测明细。Ops 给出 10 个事件逐项关联表、未派单业务原因和拓扑采样时间缺口。ResCtl 给出长期 DEFER 业务的搜索状态与拒绝原因、路径提交/确认耗时分布、八条重点业务首次处置时刻。
+2. 每项改动都补确定性单测，并提供真实轨迹的改前/改后离线回放。不得通过修改评分数据、放宽 QoS/容量硬约束或隐藏困难业务改善指标。
+3. 总负责人合并后运行 `cd offline && NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -q`，并用真实 `qwen2.5-0.5b-b03-sft-v2` 跑 `conf01/sce05/script-01` 离线回归。
+4. 只有离线证据说明改动有望修复有效评分损失，再决定是否启动本地 `11010` 的 1800 秒复测。复测通过后再讨论新镜像打包；SFT-v3 排在输入格式和调度策略稳定之后。
+
+### 历史执行记录与旧流程（截至 2026-12-02）
 
 2026-12-01 全程基线已完成。新版 `script-01` 实例 `20261201-120419` 在已验包的双智能体镜像上运行，由仿真器自然分配 40 条初始路径，并在第 1800 秒执行停止事件。7 次链路变化均被控制器读到，2 次自主换路均受理并确认生效，接收端累计实收 4,247,975 个包。控制器在停机后最后一次轮询遇到仿真接口关闭，常规摘要未写出，换路汇总从原始轨迹和平台回执复核得到。
 
 本地评分任务 `5844e1de-f3a6-49fe-b7de-1d755ff0f5c9` 已完成，七项均有效，参考贡献合计 **66.354756**。评分报告的唯一发布阻塞是 `CONTRACT_STATUS_UNCONFIRMED`。停机时四个模块均生成清单，两个大包级日志超过平台的单文件哈希核验上限。日志、七项明细、任务配置快照和证据索引保存在全程实验目录 `b03-natural-baseline-20261201/`。正式评分仍需赛题方提供的队伍入口及提交方式。
 
-2026-12-01 更新。修复提交 `e25b467` 已限制只给测试业务下发路径，并排除当前路径，58 项回归通过。新版 `script-09` 实例 `20261130-235431` 中，实验准备时预先把 `TSV0010` 放到 `L00010`，关闭 RX 主动触发。第 214 秒链路故障后，控制器自主提交不同路径并于第 257.8 秒确认生效。换路前后各 10 秒的接收样本达标率为 10% 和 60%，本轮没有背景业务下发或原路重提。证据位于 `data/.b03-p0-isolated/run-fault-script09/fault-reroute-evidence.json`。已验包的新版代码包包含本次修复。下一步完成无人工设置路径的新版真机全程和正式评估，并排查 43.8 秒换路延迟。
+2026-12-01 历史记录。修复提交 `e25b467` 已限制只给测试业务下发路径，并排除当前路径，58 项回归通过。新版 `script-09` 实例 `20261130-235431` 中，实验准备时预先把 `TSV0010` 放到 `L00010`，关闭 RX 主动触发。第 214 秒链路故障后，控制器自主提交不同路径并于第 257.8 秒确认生效。换路前后各 10 秒的接收样本达标率为 10% 和 60%。后续全程验证已在 12-04 的 `conf01/sce05` 实验完成，当前数据见本文开头和 `offline/reports/p0_sce05_20261204/`。
 
 2026-11-30 P0 短测已执行。新版隔离实例 `20261130-223326` 正常收包并运行到故障后，重新检测模型后的评估任务为 `d0a1fa1e-90b4-4287-be1a-be340633b520`。参考贡献合计 56.287，任务仍为 `partial/reference`，`publishable=false`。感知、连通度、业务保障、行为和模型选型有有效值，生成和下发因本轮无路径提交而样本不足。故障后测试业务 RX 样本达标率为 11.89%。本轮使用本地单队归属模式和新版评分配置，不能直接与旧版参考分对比。原始文件在 `data/.b03-p0-isolated/run-02/` 和 `data/.b03-p0-isolated/run-02-recheck/`。
 
 复盘已完成。共享容量下的 23 次暂缓均复现为剩余带宽不足，根清单缺失与 Q13 确认方式仍待赛题方答复。正式发布也受生成、下发两项的缺失处置限制。详见 [P0 暂缓诊断与 Q13 咨询稿](offline/docs/p0_defer_q13.md)。
 
-**先带着新版环境跑出一套完整、可复核的 10010 评估，再决定优化什么。** 已有代码和模型足以启动这轮实验。当前最需要确认的是队伍调用能否计分、四类日志能否通过校验，以及平台是否允许发布。
+上述旧轮次的短测和评分记录用于追溯历史问题。当前全程复测已完成，执行优先级以本文顶部「当前进度」和「当前阶段执行计划」为准。
 
-### P0 · 新版短测流程（已执行，供复跑）
+### 旧 P0 · 新版短测流程（已执行，仅作历史参考）
 
 | 顺序 | 执行项 | 完成凭证 |
 | --- | --- | --- |
@@ -81,7 +102,7 @@ python3 offline/scripts/evaluate_official_experiment.py \
   --eval-url "$B03_EVAL_URL" --run-dir "$run_dir" --config-id "$B03_CONFIG_ID"
 ```
 
-### P1 · 逐一解除缺项，跑满 1800 秒基线
+### 旧 P1 · 逐一解除缺项，跑满 1800 秒基线
 
 上次共享组参考贡献 **15.629** 来自模型选型 **15 分**与业务保障 **0.629 分**。业务保障原始值 **40.94%**，当时计分基准为 **40%**。新版包配置文件写的是 **10%**，本轮以实际任务加载的配置为准，并保存配置内容。比较时使用同一口径的原始值和样本，分开记录两套配置的加权贡献。
 
@@ -96,7 +117,7 @@ python3 offline/scripts/evaluate_official_experiment.py \
 
 **P1 交付一套完整基线。** 使用新版智能体镜像启动双智能体，在图形界面启动同一脚本。进入 `running` 后，把 `/sdn-ui/meta` 的 `run` 对象保存为该轮实验目录中的 `instance.json`，同目录保留控制器轨迹和启动记录。确认控制器覆盖从 T0 到脚本自然结束，统计下发、受理、确认、兜底与异常。结束后核对停机收尾和实例目录，将上面命令的 `--run-dir` 指向该轮目录，再保存七项计分明细。只有运行到自然结束且证据完整才作为全程对照。只有平台给出 `publishState.publishable=true` 和非空 `official-score.json` 的 `total_score` 才填写正式总分。若仅回 `partial/reference`，保留参考贡献、可用原始指标与阻塞事项，继续追踪负责方。一次全程预留约 45–60 分钟含部署启动和评估等待。
 
-### P2 · 用证据选一个提分改动
+### 旧 P2 · 用证据选一个提分改动
 
 先固定 P1 基线的提交、镜像、模型、配置和窗口。业务保障权重 **40 分**，优先用 RX 分业务、分区间的时延、丢包、有效带宽找出拉低指标的原因。连通度、行为质量、模型选型各 15 分，感知、生成、下发三个时效项各 5 分，均按实际有效样本追踪。
 
@@ -108,7 +129,22 @@ python3 offline/scripts/evaluate_official_experiment.py \
 
 先挑一个由本轮数据支持的方向，在同一个脚本、同样条件下对比基线和候选。`script-01` 做复现，`script-02` 做 1560 秒新增业务验收，`script-08` 检验断链与链路恢复。资源允许时让每组至少重复两次，验证趋势是否一致。候选需保持已执行非法变更为 0、受理后能核对实际生效、高优业务表现不退化，并在有效评分维度或对应原始指标上改善，才替换基线。每轮留一行记录 `提交 / 模型 / 配置 / 脚本 / instanceId / taskId / 七项状态 / 样本数 / 结论`。
 
-### P3 · 更新证明材料并演练提交
+复现 69.092 分的 `script-01` 实例 `20261202-015040` 时，经 LiteLLM 使用 `qwen2.5-0.5b-b03-sft-v2`，评分配置为 `6bbd7ce6-f7f0-4391-877b-0d9c8958d91f`（版本 `20261103`）。以当前代码构建 ResCtl，在部署配置中启用以下设置。
+
+```dotenv
+B03_CAPACITY_MODE=directional
+B03_PRIORITY_POLICY=test_first
+B03_HEADROOM=0.03
+B03_RX_TRIGGER=1
+B03_RX_REROUTE_COOLDOWN=90
+B03_STOP_AFTER_DECISIONS=1
+B03_PATH_SUBMIT_TIMEOUT=10
+B03_PRIORITIZE_TOPOLOGY_EVENTS=1
+B03_POLL_EVENTS_DURING_CONFIRMATION=1
+B03_PARALLEL_SERVICE_DETAILS=1
+```
+
+### 旧 P3 · 更新证明材料并演练提交
 
 1. 队友按通过验收的版本刷新实验图表、运行记录和 10010 明细。扩展实验用独立目录，保留旧结果的版本和来源。
 2. 队长核对报名号 `B03-20261115-0016`、两份 Word 与三件归档的版本。用 `offline/scripts/package_b03.py` 重建与实验一致的归档。证据包使用完整实例；提交前检查两份报告能打开、归档能解包、镜像能加载，并用干净部署复核一次。
@@ -118,8 +154,9 @@ python3 offline/scripts/evaluate_official_experiment.py \
 
 | 角色 | 马上开工 | 当天产出 |
 | --- | --- | --- |
-| 队长 | 约定一台机器和实验时段，确认比赛身份与 Q13 口径。在 10010 现场核对一次任务。 | 一张七项评分与状态表、一份带实例和任务 ID 的待答复问题单。 |
-| 队友 | 用 `e25b467` 或之后经过验证的版本部署，准备首轮新版全程基线。 | 新版部署记录、短跑日志目录、明细 JSON、全程运行与容量检查记录。 |
+| Ops 队友 | 按当前任务单复盘事件关联、工单覆盖和拓扑快照缺口。 | 事件关联审计、未派单 TSV 原因、回放结果和单测。 |
+| ResCtl 队友 | 按当前任务单复盘候选可行性、DEFER、下发回执和队列时延。 | 候选审计、提交时延分布、重点业务调度时间、回放结果和单测。 |
+| 总负责人 | 复核改动和证据，运行真实 0.5B 回归，决定下一轮 11010 或镜像构建。 | 合并记录、全量测试、同场景回归结果和是否启动正式全程复测的结论。 |
 
 当天以「知道每个缺项为何缺、能跑完并定位完整实例」为交付目标。只有充分确认基线可复核，才开启策略改动分支。评分历史见[原始在线对照汇总](offline/reports/b03_official_ab_20261130.json)和[实验报告](offline/docs/experiment_report.md)。
 
@@ -187,19 +224,15 @@ python3 offline/scripts/evaluate_official_experiment.py \
 
 ## 四、团队 Git 分支协作手册（直接照着敲命令）
 
-> 分工模式：**队长维护 `main` 主线，队友各自开分支开发，定期从 `main` 同步，做完一个功能就合并回 `main`。**
+> 当前 P0 工作基线是 `docs/update-ops-status`，尚未合并到 `main`。队友从该分支开任务分支，并将 PR 目标设为 `docs/update-ops-status`，不要基于旧 `main` 开始本轮优化。
 
 ### 1. 队友第一次拉代码并建自己的分支
 
 ```bash
 git clone https://github.com/zhupeng12345/DXmatch.git
 cd DXmatch
-# 确认当前在 main 且最新
-git checkout main
-git pull origin main
-
-# 切一个自己任务的功能分支（举例：做在线适配）
-git checkout -b feat/online-adapter
+git fetch origin docs/update-ops-status
+git checkout -b feat/ops-event-audit origin/docs/update-ops-status
 ```
 
 ### 2. 开发过程中：如何把队长 `main` 的最新改动同步到自己分支？
@@ -207,11 +240,11 @@ git checkout -b feat/online-adapter
 队长更新了 `main` 后，队友先提交或暂存自己当前改动，再执行：
 
 ```bash
-# 1) 把远端最新 main 拉下来
-git fetch origin main
+# 1) 把远端最新 P0 基线拉下来
+git fetch origin docs/update-ops-status
 
-# 2) 把最新 main 合并到自己当前分支（推荐 merge，对新手最安全）
-git merge origin/main
+# 2) 把最新 P0 基线合并到自己当前分支
+git merge origin/docs/update-ops-status
 
 # 3) 如果有冲突，解决冲突后跑一遍单测确认没破坏任何功能
 cd offline && python3 -m unittest discover -s tests -v && cd ..
@@ -231,16 +264,16 @@ git commit -m "feat: add online simulator adapter for M4-2"
 git push -u origin feat/online-adapter
 ```
 
-推上去后，在 GitHub 网页点 **Pull Request (`feat/online-adapter` → `main`)**，队长复核并确认单测通过后合并进 `main`。
+推上去后，在 GitHub 网页点 **Pull Request（任务分支 → `docs/update-ops-status`）**，队长复核单测和回放结果后合并。
 
-### 4. 队长合并队友分支到 `main` 的快捷命令（或直接在 GitHub 点 Merge PR）
+### 4. 队长合并队友分支到当前 P0 基线的快捷命令（或直接在 GitHub 点 Merge PR）
 
 ```bash
-git checkout main
-git pull origin main
-git merge --no-ff origin/feat/online-adapter
+git checkout docs/update-ops-status
+git pull origin docs/update-ops-status
+git merge --no-ff origin/feat/ops-event-audit
 cd offline && python3 -m unittest discover -s tests -v && cd ..
-git push origin main
+git push origin docs/update-ops-status
 ```
 
 ---

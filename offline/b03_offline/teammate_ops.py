@@ -11,7 +11,6 @@ from teammate.运维agent.qos_route import Network as TeammateNetwork
 from .agents import A2AWorkOrder, OpsAgent
 from .capacity import CapacityController
 from .data_loader import ScriptEvent, Service
-from .path_search import search_feasible_paths
 
 
 def _decimal(value: int | float) -> Decimal:
@@ -130,9 +129,9 @@ class TeammateOpsAgent(OpsAgent):
             alternatives.append({
                 "links": list(link_ids),
                 "bottleneckBps": float(metrics["bottleneckBps"]),
-                "delayMs": float(metrics["delayMs"]),
-                "jitterMs": float(metrics["jitterMs"]),
-                "packetLossRate": float(metrics["packetLossRate"]),
+                "delayMs": round(float(metrics["delayMs"]), 4),
+                "jitterMs": round(float(metrics["jitterMs"]), 4),
+                "packetLossRate": float(f"{metrics['packetLossRate']:.4g}"),
                 "pathPolicyEligible": transit_allowed,
                 "capacityFeasible": transit_allowed and not capacity_shortfalls,
                 "capacityShortfalls": [
@@ -143,25 +142,8 @@ class TeammateOpsAgent(OpsAgent):
             if len(alternatives) >= self.route_count:
                 break
 
-        available_bandwidth = controller.ledger.make_available_bw_fn(
-            controller.graph,
-            exclude_service_id=service.service_id,
-        )
-        excluded_paths = {tuple(active_path)} if controller.exclude_current_path and active_path else set()
-        capacity_result = search_feasible_paths(
-            controller.graph,
-            service,
-            max_candidates=controller.max_candidates,
-            max_expansions=controller.max_expansions,
-            max_hops=controller.max_hops,
-            transit_node_types=controller.transit_node_types,
-            available_bw_fn=available_bandwidth,
-            exclude_link_sequences=excluded_paths,
-        )
-        failure_code = (
-            capacity_result.failure_reason.split(":", 1)[0]
-            if capacity_result.failure_reason else None
-        )
+        capacity_result = controller.find_paths(service.service_id, register_candidates=False)
+        reason = capacity_result["failureReason"]
         return {
             "engine": "teammate.qos_route",
             "individualQosSearch": {
@@ -170,11 +152,8 @@ class TeammateOpsAgent(OpsAgent):
             },
             "alternatives": alternatives,
             "capacitySearch": {
-                "status": capacity_result.status,
-                "failureCode": failure_code,
-                "candidateCount": len(capacity_result.candidates),
-                "budgetExhausted": capacity_result.budget_exhausted,
-                "expansionsUsed": capacity_result.expansions_used,
-                "maxExpansions": capacity_result.max_expansions,
+                "status": capacity_result["searchStatus"],
+                "failureCode": reason.split(":", 1)[0] if reason else None,
+                "candidateCount": capacity_result["candidateCount"],
             },
         }
