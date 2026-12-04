@@ -4,13 +4,14 @@
 
 ## 当前进度（2026-12-04）
 
-- **GitHub**：P0 代码、单测、队友任务单和离线证据包已推送至 `docs/update-ops-status`。P0 实现提交 `c7383c9`，公开文档已同步最新实验状态。
+- **GitHub**：P0 代码、单测、队友任务单和离线证据包已合并至 `main`，合并提交 `73a4d26`，P0 实现提交 `c7383c9`。本次评测版本已登记在 `versions/B03-v2026.12.04-p0-conf01-sce05-script01/`。
 - **验证**：全量单测 `81/81` 通过。`sce20261031-conf01/sce05/script-01` 的 1800 秒运行完成，实例 `20261204-114928`。真实 `0.5B-SFT-v2` 工单 prompt 均值 `1546.52`、最大 `2320` tokens，0 次规则兜底、0 次非法变更；八条重点业务均确认过首次换路。
 - **评分**：本地隔离 `11010` 评测客观参考分 `76.773744/100`，任务为 `reference` 且 `publishable=false`。10/10 计分事件被感知，但只有 1/10 形成正式事件关联提交；另有 173 秒拓扑快照缺口、issue 拒绝/耗时及首次调度偏晚问题。`78.221497` 来自不同且规模小七倍的场景，不作为直接 A/B。
 - **Ops 队友**：复核 10 个计分事件与工单/正式提交的关联，解释 5 条未进工单的初始 TSV，并定位拓扑快照缺口。
 - **ResCtl 队友**：针对长期 DEFER、候选可行性、平台拒绝和提交确认耗时做确定性离线复盘，统计八条重点业务的首次处置时刻。
 - **总负责人**：审阅两边结果，合并后运行真实 0.5B 同场景离线回归，再决定是否进行新一轮 `11010` 复测、构建线上镜像或启动 SFT-v3。
 - **共享入口**：[队友任务单](offline/docs/TEAMMATE_P0_OPTIMIZATION_BRIEF_20261204.md)、[可共享证据包](offline/reports/p0_sce05_20261204/README.md)、[最新实验报告](offline/docs/experiment_report.md)。
+- **队友 PR 状态**：PR #3 改动与 P0 的 A2A/算路文件重叠，GitHub 当前标记 `CONFLICTING`。先在独立分支基于最新 `main` 整合并跑全量测试，再更新 PR，不把未合入改动计入当前版本。
 
 ---
 
@@ -224,15 +225,16 @@ B03_PARALLEL_SERVICE_DETAILS=1
 
 ## 四、团队 Git 分支协作手册（直接照着敲命令）
 
-> 当前 P0 工作基线是 `docs/update-ops-status`，尚未合并到 `main`。队友从该分支开任务分支，并将 PR 目标设为 `docs/update-ops-status`，不要基于旧 `main` 开始本轮优化。
+> 当前 P0 工作基线已合并到 `main`（`73a4d26`）。队友从最新 `origin/main` 开任务分支，并将 PR 目标设为 `main`。
 
 ### 1. 队友第一次拉代码并建自己的分支
 
 ```bash
 git clone https://github.com/zhupeng12345/DXmatch.git
 cd DXmatch
-git fetch origin docs/update-ops-status
-git checkout -b feat/ops-event-audit origin/docs/update-ops-status
+git checkout main
+git pull --ff-only origin main
+git checkout -b feat/ops-event-audit
 ```
 
 ### 2. 开发过程中：如何把队长 `main` 的最新改动同步到自己分支？
@@ -240,11 +242,11 @@ git checkout -b feat/ops-event-audit origin/docs/update-ops-status
 队长更新了 `main` 后，队友先提交或暂存自己当前改动，再执行：
 
 ```bash
-# 1) 把远端最新 P0 基线拉下来
-git fetch origin docs/update-ops-status
+# 1) 把远端最新 main 拉下来
+git fetch origin main
 
-# 2) 把最新 P0 基线合并到自己当前分支
-git merge origin/docs/update-ops-status
+# 2) 把最新 main 合并到自己当前分支
+git merge origin/main
 
 # 3) 如果有冲突，解决冲突后跑一遍单测确认没破坏任何功能
 cd offline && python3 -m unittest discover -s tests -v && cd ..
@@ -264,16 +266,16 @@ git commit -m "feat: add online simulator adapter for M4-2"
 git push -u origin feat/online-adapter
 ```
 
-推上去后，在 GitHub 网页点 **Pull Request（任务分支 → `docs/update-ops-status`）**，队长复核单测和回放结果后合并。
+推上去后，在 GitHub 网页点 **Pull Request（任务分支 → `main`）**，队长复核单测和回放结果后合并。
 
-### 4. 队长合并队友分支到当前 P0 基线的快捷命令（或直接在 GitHub 点 Merge PR）
+### 4. 队长合并队友分支到 `main` 的快捷命令（或直接在 GitHub 点 Merge PR）
 
 ```bash
-git checkout docs/update-ops-status
-git pull origin docs/update-ops-status
+git checkout main
+git pull --ff-only origin main
 git merge --no-ff origin/feat/ops-event-audit
 cd offline && python3 -m unittest discover -s tests -v && cd ..
-git push origin docs/update-ops-status
+git push origin main
 ```
 
 ---

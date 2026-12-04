@@ -4,7 +4,7 @@
 
 ## 当前进度（2026 年 12 月 4 日）
 
-最新 P0 代码和离线证据已推送到 GitHub 分支 `docs/update-ops-status`，P0 实现提交为 `c7383c9`。公开文档已同步当前评测状态。代码包括异步事件感知、重试防循环、BGV 快照去重、LLM 输入压缩、窄带与受限搜索改进。全量单测 **81/81 通过**。
+最新 P0 代码和离线证据已合并到 GitHub 默认分支 `main`，合并提交为 `73a4d26`，P0 实现提交为 `c7383c9`。代码包括异步事件感知、重试防循环、BGV 快照去重、LLM 输入压缩、窄带与受限搜索改进。全量单测 **81/81 通过**。本次已评测版本的目录、manifest 和 Git tag 见 [版本记录](versions/README.md)。
 
 同一官方任务 `sce20261031-conf01/sce05/script-01` 已完成本地 1800 秒仿真，并在隔离评测端 `11010` 得到客观参考分 **76.773744/100**。任务类别为 `reference`，`publishable=false`，不是正式比赛成绩。10/10 计分事件被感知（sense `5/5`），八条重点业务都至少确认过一次换路。工单 prompt 平均 `1546.52`、最大 `2320` tokens，无规则兜底或非法变更。
 
@@ -160,10 +160,10 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765 \
 
 ## 五、团队 Git 协作约定（分支开发，通过 PR 合并）
 
-- **当前协作基线**：P0 最新代码位于 `docs/update-ops-status`。当前队友工作应从该分支创建任务分支，避免从尚未包含本轮 P0 的 `main` 分出。
+- **当前协作基线**：P0 最新代码已合入 `main`。队友从最新 `origin/main` 创建任务分支。
 - **Ops 队友**：负责事件关联、工单覆盖和拓扑采样缺口，任务与验收见 [P0 队友任务单](offline/docs/TEAMMATE_P0_OPTIMIZATION_BRIEF_20261204.md)。在线接口按 [Ops Agent A2A 契约](offline/docs/ops_agent_integration.md)。
 - **ResCtl 队友**：负责可行候选、长期 DEFER、提交/确认时延和调度公平性，保持路径硬校验、容量账本、`stateVersion` 与 `requestId` 幂等。
-- **协作流程**：每人从 `origin/docs/update-ops-status` 创建独立任务分支，提交并推送后发 PR 到 `docs/update-ops-status`。PR 写明改动模块、接口影响、测试命令和真实轨迹回放结果。接口调整先更新契约并配集成测试，避免多人直接共改同一文件。
+- **协作流程**：每人从 `origin/main` 创建独立任务分支，提交并推送后发 PR 到 `main`。PR 写明改动模块、接口影响、测试命令和真实轨迹回放结果。接口调整先更新契约并配集成测试，避免多人直接共改同一文件。
 - **三条红线**：
   1. 绝不修改 `data/` 和 `赛题/` 里的任何官方文件；
   2. 绝不把大体积数据集、模型权重（`.gguf`/`.safetensors`）、临时日志（`offline/runs/`）提交进 Git；
