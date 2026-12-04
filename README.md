@@ -6,7 +6,7 @@
 
 - **代码**：P0 基线在 `main`，实现 commit `c7383c9`，合并 commit `73a4d26`，Git tag `b03-v2026.12.04-p0-conf01-sce05-script01`。
 - **模型**：本地同场景全程复测使用 `Qwen2.5-0.5B-B03-SFT-v2-Q4_K_M`，GGUF 的 SHA-256 和本地验证情况见模型卡。
-- **代码质量**：81 项单元测试通过。P0 包含异步事件感知、RX/mismatch 防重复、BGV 快照去重、LLM 输入压缩和搜索改进。
+- **代码质量**：83 项单元测试通过。P0 包含异步事件感知、RX/mismatch 防重复、BGV 快照去重、LLM 输入压缩和搜索改进。
 
 ## 去哪里找
 
@@ -18,6 +18,7 @@
 | VM921 官方线上成绩和问题 | [官方评测运行记录](versions/03-evaluations/2026-12-04-vm921-conf01-sce05-script01/README.md) |
 | 本地官方参赛包同场景自测 | [11010 运行记录](versions/03-evaluations/2026-12-04-local-11010-conf01-sce05-script01/README.md) |
 | 当前团队进度与任务 | [TASKS.md](TASKS.md) |
+| Ops 队友离线优化入口 | [本地优化工具包](offline/teammate-kit/ops/README.md) |
 | P0 本地运行结果摘要 | [sce05 运行摘要](offline/reports/p0_sce05_20261204/README.md) |
 | 离线算路框架怎么运行 | [offline 使用说明](offline/README.md) |
 

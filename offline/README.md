@@ -10,7 +10,7 @@
 - `02-models/` 说明模型文件、量化和 SHA-256。
 - `03-evaluations/` 按每一次运行分别登记官方线上和本地自测结果。
 
-当前 P0 代码已合并到 `main`，实现 commit `c7383c9`，全量单测 `81/81` 通过。12 月 4 日本地 `conf01/sce05/script-01` 复测是 `11010` 的 reference，`publishable=false`。VM921 官方线上运行是另一份评测，不能和本地结果混成同一分数。各次运行的记录见根目录 [`versions/03-evaluations/`](../versions/03-evaluations/README.md)。
+当前 P0 代码已合并到 `main`，实现 commit `c7383c9`，当前全量单测 `83/83` 通过。12 月 4 日本地 `conf01/sce05/script-01` 复测是 `11010` 的 reference，`publishable=false`。VM921 官方线上运行是另一份评测，不能和本地结果混成同一分数。各次运行的记录见根目录 [`versions/03-evaluations/`](../versions/03-evaluations/README.md)。
 
 ## 常用目录
 
@@ -35,7 +35,7 @@ cd /home/pz/DXmatch/offline
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -q
 ```
 
-当前全量结果是 `81/81 OK`。核心 `b03_offline/` 保持 Python 标准库。单独的队友 MILP 规划工具可能需要 NumPy/SciPy。
+当前全量结果是 `83/83 OK`。核心 `b03_offline/` 保持 Python 标准库。单独的队友 MILP 规划工具可能需要 NumPy/SciPy。
 
 ### 跑一个离线算路教学例子
 
@@ -56,6 +56,8 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765
 ## 当前团队自测任务
 
 当前待办和团队分工见仓库根目录 [`TASKS.md`](../TASKS.md)。本地 P0 运行摘要见 [`sce05 运行记录`](reports/p0_sce05_20261204/README.md)。
+
+没有官方仿真包的队友可按 [`Ops 队友本地优化工具包`](teammate-kit/ops/README.md)下载模型，直接运行纯本地 badcase 测试和 32 道模型工具调用回归。
 
 本地 `11010` 的分数是隔离评测参考分，不是正式比赛成绩。版本、模型和每轮评分分开登记在根目录的 `versions/`，完整待办见 [TASKS.md](../TASKS.md)。
 

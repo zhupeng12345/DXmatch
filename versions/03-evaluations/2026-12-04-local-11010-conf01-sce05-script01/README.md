@@ -78,6 +78,8 @@
 
 Ops 方向的合并验收至少要交付：逐业务处置表、事件到工单关联表、Ops 与 ResCtl 候选一致性统计、重复 `NO_PATH` 抑制结果、针对上表 badcase 的新增单测，以及上述全量单测通过结果。任何候选不可行时，报告具体阻塞条件，不以降低 QoS 或容量硬约束换取通过。
 
+队友可从[工具包说明](../../../offline/teammate-kit/ops/README.md)开始。模型与 CPU 运行时已打包到 [GitHub Release](https://github.com/zhupeng12345/DXmatch/releases/download/b03-ops-offline-kit-2026.12.04/B03-Ops-Offline-Kit-2026.12.04.zip)。包内模型完成 `32/32` 锁定/留出工具调用回归，非法调用和非法状态变更均为 `0`。这是 ResCtl 模型工具调用验证，不替代 Ops badcase 单测。
+
 ## 复核边界
 
 - VM921 官方结果见 [官方运行记录](../2026-12-04-vm921-conf01-sce05-script01/README.md)。官方逐工单 trace 不在评测交付目录，因此不能把本地逐业务工单数移植到官方运行。
