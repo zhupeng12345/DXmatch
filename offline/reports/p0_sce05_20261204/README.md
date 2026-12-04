@@ -2,6 +2,8 @@
 
 对应 sce20261031-conf01 / sce05 / script-01，实例 20261204-114928。此为本地 11010 的 objective reference 结果，不是正式比赛发布分。
 
+对应代码 commit `c7383c9`，合并 commit `73a4d26`，Git tag `b03-v2026.12.04-p0-conf01-sce05-script01`。真实参赛模型是 `Qwen2.5-0.5B-B03-SFT-v2-Q4_K_M`，权重信息见根目录 [`versions/02-models/`](../../../versions/02-models/README.md)。全部代码、模型和评分运行记录见 [`versions/`](../../../versions/README.md)。
+
 ## 文件说明
 
 - online_trace.jsonl：102 张工单、决策和路径提交轨迹。可用于复查派单、DEFER、APPLY 和 fallback。
