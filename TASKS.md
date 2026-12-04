@@ -224,19 +224,15 @@ B03_PARALLEL_SERVICE_DETAILS=1
 
 ## 四、团队 Git 分支协作手册（直接照着敲命令）
 
-> 分工模式：**队长维护 `main` 主线，队友各自开分支开发，定期从 `main` 同步，做完一个功能就合并回 `main`。**
+> 当前 P0 工作基线是 `docs/update-ops-status`，尚未合并到 `main`。队友从该分支开任务分支，并将 PR 目标设为 `docs/update-ops-status`，不要基于旧 `main` 开始本轮优化。
 
 ### 1. 队友第一次拉代码并建自己的分支
 
 ```bash
 git clone https://github.com/zhupeng12345/DXmatch.git
 cd DXmatch
-# 确认当前在 main 且最新
-git checkout main
-git pull origin main
-
-# 切一个自己任务的功能分支（举例：做在线适配）
-git checkout -b feat/online-adapter
+git fetch origin docs/update-ops-status
+git checkout -b feat/ops-event-audit origin/docs/update-ops-status
 ```
 
 ### 2. 开发过程中：如何把队长 `main` 的最新改动同步到自己分支？
@@ -244,11 +240,11 @@ git checkout -b feat/online-adapter
 队长更新了 `main` 后，队友先提交或暂存自己当前改动，再执行：
 
 ```bash
-# 1) 把远端最新 main 拉下来
-git fetch origin main
+# 1) 把远端最新 P0 基线拉下来
+git fetch origin docs/update-ops-status
 
-# 2) 把最新 main 合并到自己当前分支（推荐 merge，对新手最安全）
-git merge origin/main
+# 2) 把最新 P0 基线合并到自己当前分支
+git merge origin/docs/update-ops-status
 
 # 3) 如果有冲突，解决冲突后跑一遍单测确认没破坏任何功能
 cd offline && python3 -m unittest discover -s tests -v && cd ..
@@ -268,16 +264,16 @@ git commit -m "feat: add online simulator adapter for M4-2"
 git push -u origin feat/online-adapter
 ```
 
-推上去后，在 GitHub 网页点 **Pull Request (`feat/online-adapter` → `main`)**，队长复核并确认单测通过后合并进 `main`。
+推上去后，在 GitHub 网页点 **Pull Request（任务分支 → `docs/update-ops-status`）**，队长复核单测和回放结果后合并。
 
-### 4. 队长合并队友分支到 `main` 的快捷命令（或直接在 GitHub 点 Merge PR）
+### 4. 队长合并队友分支到当前 P0 基线的快捷命令（或直接在 GitHub 点 Merge PR）
 
 ```bash
-git checkout main
-git pull origin main
-git merge --no-ff origin/feat/online-adapter
+git checkout docs/update-ops-status
+git pull origin docs/update-ops-status
+git merge --no-ff origin/feat/ops-event-audit
 cd offline && python3 -m unittest discover -s tests -v && cd ..
-git push origin main
+git push origin docs/update-ops-status
 ```
 
 ---

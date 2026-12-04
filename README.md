@@ -160,10 +160,10 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765 \
 
 ## 五、团队 Git 协作约定（分支开发，通过 PR 合并）
 
-- **`main` 分支**：共享母版，Ops Agent 接入已随 PR #1 合并。后续改动通过 Pull Request 合并，不要直接提交到 `main`。
-- **Enz-B、lllxinyu**：负责后续运维智能体开发，分别从最新 `main` 建立 `feat/ops-agent-enz-b`、`feat/ops-agent-lllxinyu`。在线接口按 [Ops Agent A2A 契约](offline/docs/ops_agent_integration.md)，当前适配器和测试见 `offline/b03_offline/teammate_ops.py` 与 `offline/tests/test_teammate_ops.py`。
-- **Vivian8999**：负责资源调度智能体，建议使用 `feat/resctl-agent-vivian8999`；容量账本与候选应用的改动和 Vivian 的分支协同，避免并行改同一文件。保持 Ops 的 `A2AWorkOrder` 兼容，覆盖候选硬校验、`stateVersion`、`requestId` 幂等、方向容量及路径生效确认。
-- **协作流程**：每人从最新 `main` 创建自己的分支，提交并推送后发 PR。PR 写明改动模块、接口影响、测试命令和运行证据。接口调整先更新契约并配集成测试；避免多人直接共改同一文件。
+- **当前协作基线**：P0 最新代码位于 `docs/update-ops-status`。当前队友工作应从该分支创建任务分支，避免从尚未包含本轮 P0 的 `main` 分出。
+- **Ops 队友**：负责事件关联、工单覆盖和拓扑采样缺口，任务与验收见 [P0 队友任务单](offline/docs/TEAMMATE_P0_OPTIMIZATION_BRIEF_20261204.md)。在线接口按 [Ops Agent A2A 契约](offline/docs/ops_agent_integration.md)。
+- **ResCtl 队友**：负责可行候选、长期 DEFER、提交/确认时延和调度公平性，保持路径硬校验、容量账本、`stateVersion` 与 `requestId` 幂等。
+- **协作流程**：每人从 `origin/docs/update-ops-status` 创建独立任务分支，提交并推送后发 PR 到 `docs/update-ops-status`。PR 写明改动模块、接口影响、测试命令和真实轨迹回放结果。接口调整先更新契约并配集成测试，避免多人直接共改同一文件。
 - **三条红线**：
   1. 绝不修改 `data/` 和 `赛题/` 里的任何官方文件；
   2. 绝不把大体积数据集、模型权重（`.gguf`/`.safetensors`）、临时日志（`offline/runs/`）提交进 Git；
