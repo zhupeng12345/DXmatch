@@ -15,7 +15,12 @@
     "durationSeconds": 1800.606
   },
   "model": {
-    "alias": "qwen2.5-0.5b-b03-sft-v2"
+    "name": "Qwen2.5-0.5B-B03-SFT-v2-Q4_K_M",
+    "alias": "qwen2.5-0.5b-b03-sft-v2",
+    "file": "qwen2.5-0.5b-b03-sft-v2-q4_k_m.gguf",
+    "quantization": "Q4_K_M",
+    "sizeMegabytes": 380,
+    "sha256": "b44b546ddcba039b36293e813c738e7c25812fc1241e844f6b538828ef25c9cc"
   },
   "evaluation": {
     "environment": "local-isolated-11010",
