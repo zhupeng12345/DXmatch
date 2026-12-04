@@ -10,7 +10,7 @@
 - `02-models/` 说明模型文件、量化和 SHA-256。
 - `03-evaluations/` 按每一次运行分别登记官方线上和本地自测结果。
 
-当前 P0 代码已合并到 `main`，实现 commit `c7383c9`，全量单测 `81/81` 通过。12 月 4 日本地 `conf01/sce05/script-01` 复测是 `11010` 的 reference，`publishable=false`。VM921 官方线上运行是另一份评测，不能和本地结果混成同一分数。大白话的完整对比见 [12 月 4 日评测报告](docs/B03_2026-12-04_官方评测与本地离线自测报告.md)。
+当前 P0 代码已合并到 `main`，实现 commit `c7383c9`，全量单测 `81/81` 通过。12 月 4 日本地 `conf01/sce05/script-01` 复测是 `11010` 的 reference，`publishable=false`。VM921 官方线上运行是另一份评测，不能和本地结果混成同一分数。各次运行的记录见根目录 [`versions/03-evaluations/`](../versions/03-evaluations/README.md)。
 
 ## 常用目录
 
@@ -22,9 +22,9 @@
 | `scripts/` | 运行、评测、打包工具 | 把重复的命令做成脚本 |
 | `deploy/` | Compose、Dockerfile 和启动入口 | 本地或比赛容器怎么启动 |
 | `teammate/` | 队友模块 | 运维诊断和资源规划代码 |
-| `reports/` | 体积受控的结果 | 保存可随代码分享的报告和小证据 |
+| `reports/` | 本机生成的实验结果 | 公开版本只保留摘要说明 |
 | `web/` | 网页沙盘 | 浏览器里看网络和模型工具过程 |
-| `docs/` | 说明和交接 | 设计、运行记录、评测解释和接口约定 |
+| `docs/` | 本机开发文档 | 不属于公共版本索引 |
 
 ## 从哪里开始
 
@@ -55,7 +55,7 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765
 
 ## 当前团队自测任务
 
-Ops 队友查 10 个计分事件为何只有 1 个形成正式生成关联、5 条初始 TSV 为何没有派单，以及拓扑快照为什么缺 173 秒。ResCtl 队友查可行候选、长期 DEFER、路径拒绝和确认耗时。两边的输入和交付格式写在 [队友 P0 任务单](docs/TEAMMATE_P0_OPTIMIZATION_BRIEF_20261204.md)，小型轨迹和明细在 [sce05 证据包](reports/p0_sce05_20261204/README.md)。
+当前待办和团队分工见仓库根目录 [`TASKS.md`](../TASKS.md)。本地 P0 运行摘要见 [`sce05 运行记录`](reports/p0_sce05_20261204/README.md)。
 
 本地 `11010` 的分数是隔离评测参考分，不是正式比赛成绩。版本、模型和每轮评分分开登记在根目录的 `versions/`，完整待办见 [TASKS.md](../TASKS.md)。
 

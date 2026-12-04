@@ -6,4 +6,4 @@
 - **验证**：12 张工单都带 Ops 路由诊断；3 次路径提交确认生效；最终压缩版无 context overflow、无 fallback、无非法变更；当时全量单测 60 项通过。
 - **边界**：约 240 秒短测，不是 1800 秒全程，不是官方评分结果，也没有证明 TSV0008 的 RX 得到改善。
 
-接口细节见 [`offline/docs/ops_agent_integration.md`](../../../offline/docs/ops_agent_integration.md)，实验摘要见 [`offline/reports/b03_ops_agent_integration_20261201.md`](../../../offline/reports/b03_ops_agent_integration_20261201.md)。
+该阶段源码可从本页列出的 Git 提交取回。后续运行结果按场景登记在 [`versions/03-evaluations/`](../../../versions/03-evaluations/README.md)。

@@ -12,4 +12,4 @@
 | Qwen2.5 1.5B Base | Q4 | 1.04 GiB | `27/32` |
 | Qwen2.5 3B Base | Q4 | 2.00 GiB | `32/32` |
 
-完整模型文件不放 Git。可查报告 [`m5_3_pareto_frontier.json`](../../offline/reports/m5_3_pareto_frontier.json)、各模型 serving JSON 和训练报告。当前比赛主模型的精确权重哈希见 [SFT-v2 Q4_K_M 模型卡](qwen2.5-0.5b-b03-sft-v2-q4_k_m/README.md)。
+完整模型文件和本机生成的训练、serving 评测文件不放 Git。当前比赛主模型的精确权重哈希见 [SFT-v2 Q4_K_M 模型卡](qwen2.5-0.5b-b03-sft-v2-q4_k_m/README.md)。
