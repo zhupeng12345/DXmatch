@@ -25,8 +25,9 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
-from threading import Lock
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Event, Lock, Thread
 from typing import Any, Sequence
 
 from .agents import (
@@ -53,6 +54,9 @@ MAX_WORK_ORDER_EVENTS = 4
 SIMULATION_WAIT_CODES = {2001, 2002}
 PATH_ADJUSTING_CODE = 2003
 STATUS_POLL_MIN_SEC = 0.5
+EVENT_POLL_INTERVAL_SEC = 1.0
+EVENT_PAGE_SIZE = 100
+FAILED_PATH_TTL_SEC = 300.0
 
 
 class SimulatorAPIError(RuntimeError):
@@ -505,8 +509,8 @@ class OnlineRunnerConfig:
     max_ticks: int = 30
     duration_sec: float | None = None
     max_candidates: int = 3
-    max_expansions: int = 5000
-    max_hops: int = 16
+    max_expansions: int = 12000
+    max_hops: int = 20
     manage_categories: tuple[str, ...] = ("test",)
     enable_rx_trigger: bool = False
     rx_bw_margin_ratio: float = 0.90
@@ -523,7 +527,7 @@ class OnlineRunnerConfig:
     prioritize_topology_events: bool = False
     poll_events_during_confirmation: bool = False
     parallel_service_details: bool = False
-    detail_workers: int = 2
+    detail_workers: int = 12
     congestion_relief: bool = False
     defer_cooldown_sec: float = 90.0
 
@@ -570,6 +574,7 @@ class OnlineClosedLoopRunner:
         self.last_seen_service_ids: set[str] = set()
         self.t0_ts_us = self.config.t0_ts_us
         self.since_ts_us = max(0, (self.t0_ts_us or 0) - 1)
+        self._event_poll_cursor = self.since_ts_us
         self.instance_id = self.config.instance_id
         self.tick_logs: list[dict[str, Any]] = []
         self.submission_logs: list[dict[str, Any]] = []
@@ -579,6 +584,10 @@ class OnlineClosedLoopRunner:
         self._rx_windows: dict[str, tuple[tuple[str, ...], int]] = {}
         self._last_reroute_at: dict[str, float] = {}
         self._last_defer_at: dict[str, float] = {}
+        self._last_rejection_at: dict[str, float] = {}
+        self._failed_path_updated_at: dict[str, float] = {}
+        self._rx_failed_paths: dict[str, set[tuple[str, ...]]] = {}
+        self._rx_failed_node_seqs: dict[str, set[tuple[str, ...]]] = {}
         self._last_observed_paths: dict[str, tuple[str, ...]] = {}
         self._bgv_detail_cache: dict[str, dict[str, Any]] = {}
         self._pending_services: set[str] = set()
@@ -588,8 +597,15 @@ class OnlineClosedLoopRunner:
         self._pending_path: dict[str, Any] | None = None
         self._buffered_events: list[dict[str, Any]] = []
         self._snapshot_required = False
+        self._event_queue: SimpleQueue[dict[str, Any] | SimulatorAPIError] = SimpleQueue()
+        self._event_thread: Thread | None = None
+        self._event_stop = Event()
+        self._first_event_poll = Event()
+        self._initial_events_ready = Event()
 
-    def sync_snapshot(self, *, refresh_background: bool = True) -> CapacityController:
+    def sync_snapshot(
+        self, *, refresh_background: bool = True, changed_background_ids: set[str] | None = None,
+    ) -> CapacityController:
         """从官方仿真平台拉取最新全量拓扑、链路参数与活跃业务状态，重建内存 CapacityController。"""
         topo = self.client.get_topology(agent_id=self.ops_agent.agent_id)
         links_raw = self.client.get_links(agent_id=self.ops_agent.agent_id)
@@ -618,14 +634,16 @@ class OnlineClosedLoopRunner:
         if refresh_background:
             fetch_ids = list(active_ids)
         else:
+            changed_background_ids = changed_background_ids or set()
             fetch_ids = [
                 sid for sid in active_ids
-                if service_cats.get(sid) != "background" or sid not in self._bgv_detail_cache
+                if service_cats.get(sid) != "background"
+                or sid not in self._bgv_detail_cache or sid in changed_background_ids
             ]
 
         fetched_map: dict[str, dict[str, Any] | None] = {}
         if self.config.parallel_service_details and len(fetch_ids) > 1:
-            workers = max(2, min(self.config.detail_workers, len(fetch_ids)))
+            workers = min(self.config.detail_workers, len(fetch_ids))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 fetched_list = list(executor.map(self._read_service_detail, fetch_ids))
             fetched_map = dict(zip(fetch_ids, fetched_list, strict=True))
@@ -669,6 +687,7 @@ class OnlineClosedLoopRunner:
             exclude_current_path=True,
             allow_shared_bottleneck_relief=self.config.congestion_relief,
             load_aware_ranking=self.config.congestion_relief,
+            preserve_endpoint_attachments=self.config.congestion_relief,
         )
         ctrl.state_version = prev_version + 1
 
@@ -689,6 +708,30 @@ class OnlineClosedLoopRunner:
         self.controller = ctrl
         self._snapshot_required = False
         return ctrl
+
+    def _remember_failed_path(
+        self, ctrl: CapacityController, sid: str, links: tuple[str, ...],
+    ) -> None:
+        self._rx_failed_paths.setdefault(sid, set()).add(links)
+        svc = ctrl.services.get(sid)
+        if svc is not None:
+            evaluation = evaluate_path(ctrl.graph, svc, links, require_simple=True)
+            if not evaluation.structural_errors:
+                self._rx_failed_node_seqs.setdefault(sid, set()).add(evaluation.node_ids)
+        self._failed_path_updated_at[sid] = time.monotonic()
+
+    def _track_rejection(self, submission: dict[str, Any]) -> None:
+        if (
+            submission.get("result") == "rejected"
+            or submission.get("confirmation", {}).get("status") == "mismatch"
+        ):
+            assert self.controller is not None
+            sid = submission["serviceId"]
+            self._remember_failed_path(self.controller, sid, tuple(submission["linkIds"]))
+            self._last_rejection_at[sid] = time.monotonic()
+
+    def _rejection_cooling(self, sid: str, now: float) -> bool:
+        return now - self._last_rejection_at.get(sid, -float("inf")) < self.config.defer_cooldown_sec
 
     def _read_service_detail(self, service_id: str) -> dict[str, Any] | None:
         try:
@@ -767,8 +810,15 @@ class OnlineClosedLoopRunner:
                 if sid:
                     changed_services.add(sid)
 
+        now = time.monotonic()
+        for sid, last_update in list(self._failed_path_updated_at.items()):
+            if has_recovery or now - last_update >= FAILED_PATH_TTL_SEC:
+                self._failed_path_updated_at.pop(sid)
+                self._rx_failed_paths.pop(sid, None)
+                self._rx_failed_node_seqs.pop(sid, None)
         if has_recovery:
             self._last_defer_at.clear()
+            self._last_rejection_at.clear()
         elif changed_link_ids or changed_node_ids:
             for sid in list(self._last_defer_at):
                 svc = ctrl.services.get(sid)
@@ -789,11 +839,20 @@ class OnlineClosedLoopRunner:
             )
             overloaded_service_ids = {row["serviceId"] for row in evictions}
         rx_degraded = self._sample_rx(ctrl, managed_sids) if check_rx else {}
-        now = time.monotonic()
+        for sid in rx_degraded:
+            path = ctrl.active_paths[sid]
+            if path and path not in self._rx_failed_paths.get(sid, ()):
+                self._remember_failed_path(ctrl, sid, path)
+        ctrl.failed_paths = self._rx_failed_paths
+        ctrl.failed_node_sequences = self._rx_failed_node_seqs
         targets: set[str] = set()
 
         for sid in managed_sids:
             svc = ctrl.services[sid]
+            if self._rejection_cooling(sid, now):
+                rx_degraded.pop(sid, None)
+                continue
+            rejection_retry = self._last_rejection_at.pop(sid, None) is not None
             cur_links = ctrl.active_paths.get(sid)
             prev_links = self._last_observed_paths.get(sid)
             path_drifted = (
@@ -808,14 +867,14 @@ class OnlineClosedLoopRunner:
                 self._last_defer_at.pop(sid, None)
 
             if cur_links is None:
-                if is_initial_tick or sid in newly_added or sid in changed_services or has_recovery:
+                if is_initial_tick or sid in newly_added or sid in changed_services or has_recovery or rejection_retry:
                     targets.add(sid)
                 continue
 
             # 健康路径由快照直接核验，正常状态变更不要求模型重复确认。
             ev = evaluate_path(ctrl.graph, svc, cur_links, require_simple=True)
             if not ev.passed:
-                if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added or path_drifted:
+                if is_initial_tick or changed_topology or sid in changed_services or sid in newly_added or path_drifted or rejection_retry:
                     targets.add(sid)
                 rx_degraded.pop(sid, None)
                 continue
@@ -836,7 +895,7 @@ class OnlineClosedLoopRunner:
                         or sid in newly_added
                         or (defer_elapsed >= self.config.defer_cooldown_sec and reroute_elapsed >= self.config.rx_reroute_cooldown_sec)
                     )
-                    if can_retry and (is_initial_tick or has_recovery or touches_changed or path_drifted or sid in changed_services or sid in newly_added or check_rx):
+                    if can_retry and (is_initial_tick or has_recovery or touches_changed or path_drifted or sid in changed_services or sid in newly_added or check_rx or rejection_retry):
                         targets.add(sid)
                 elif is_initial_tick or changed_topology or sid in changed_services or sid in newly_added:
                     targets.add(sid)
@@ -938,6 +997,8 @@ class OnlineClosedLoopRunner:
                 result = "deferred"
             elif exc.code is None and exc.http_status is None:
                 result = "transport_uncertain"
+            elif isinstance(exc.data, dict) and exc.data.get("result") == "rejected":
+                result = "rejected"
             else:
                 result = "error"
             entry.update(result=result, errorCode=exc.code, reason=str(exc))
@@ -1001,16 +1062,13 @@ class OnlineClosedLoopRunner:
         record = {"tick": tick_idx, "eventsCount": 0, "acted": False, "submissions": []}
         polled_events = False
         if self._pending_path is not None:
-            if self.config.poll_events_during_confirmation:
+            if self._event_thread is None and self.config.poll_events_during_confirmation:
                 try:
-                    response = self._poll_events()
+                    self._collect_event_pages(self._buffered_events.append)
                 except SimulatorAPIError as exc:
                     record["eventPollError"] = str(exc)
                 else:
-                    events = response.get("events") or []
-                    self._buffered_events.extend(events)
-                    self.since_ts_us = max(self.since_ts_us, int(response.get("nextSinceTsUs") or 0))
-                    record["bufferedEventIds"] = [event.get("eventId") for event in events]
+                    record["bufferedEventIds"] = [event.get("eventId") for event in self._buffered_events]
                     polled_events = True
             submission = self._pending_path
             confirmation = self._confirm_path(submission)
@@ -1021,12 +1079,23 @@ class OnlineClosedLoopRunner:
             if confirmation["status"] == "pending":
                 record["waitCode"] = confirmation["code"]
                 return record
+            self._track_rejection(submission)
             self._pending_path = None
 
         try:
-            poll_resp = {} if polled_events else self._poll_events()
-            raw_events = self._buffered_events + list(poll_resp.get("events") or [])
-            next_cursor = int(poll_resp.get("nextSinceTsUs") or self.since_ts_us)
+            if self._event_thread is not None:
+                initial_ready = self._initial_events_ready.is_set()
+                poll_error = self._drain_event_queue()
+                if poll_error is not None:
+                    if poll_error.http_status in {401, 403} or poll_error.code == 1002:
+                        raise poll_error
+                    record["eventPollError"] = str(poll_error)
+                if not initial_ready:
+                    record["waitCode"] = poll_error.code if poll_error is not None else None
+                    return record
+            elif not polled_events:
+                self._collect_event_pages(self._buffered_events.append)
+            raw_events = self._buffered_events
             is_initial_tick = is_initial_tick or self.controller is None
             check_rx = self.config.enable_rx_trigger and (
                 is_initial_tick
@@ -1036,11 +1105,23 @@ class OnlineClosedLoopRunner:
 
             needs_snapshot = bool(raw_events) or is_initial_tick or check_rx or self._snapshot_required
             if not needs_snapshot and not self._pending_services:
-                self.since_ts_us = max(self.since_ts_us, next_cursor)
                 return record
 
-            refresh_bg = bool(raw_events) or is_initial_tick or self._snapshot_required or not self._bgv_detail_cache
-            ctrl = self.sync_snapshot(refresh_background=refresh_bg) if needs_snapshot else self.controller
+            refresh_bg = is_initial_tick or any(
+                str(ev.get("type") or "").startswith(("link_", "node_"))
+                for ev in raw_events
+            )
+            changed_bg = {
+                str(payload["serviceId"])
+                for ev in raw_events
+                if ev.get("type") == "service_state_changed"
+                and (payload := ev.get("payload") or {}).get("serviceId")
+                and _infer_service_category(payload) == "background"
+            }
+            ctrl = (
+                self.sync_snapshot(refresh_background=refresh_bg, changed_background_ids=changed_bg)
+                if needs_snapshot else self.controller
+            )
         except SimulatorAPIError as exc:
             if exc.code not in SIMULATION_WAIT_CODES:
                 raise
@@ -1049,8 +1130,11 @@ class OnlineClosedLoopRunner:
             return record
         assert ctrl is not None
         record["eventsCount"] = len(raw_events)
-        self.since_ts_us = max(self.since_ts_us, next_cursor)
-        self._buffered_events.clear()
+        self.since_ts_us = max(
+            self.since_ts_us,
+            max((int(event.get("tsUs") or 0) for event in raw_events), default=0),
+        )
+        self._buffered_events = []
         target_sids, newly_added, rx_degraded = self._select_target_services(
             ctrl, raw_events, is_initial_tick=is_initial_tick, check_rx=check_rx
         )
@@ -1067,6 +1151,8 @@ class OnlineClosedLoopRunner:
 
         target_ids = (self._pending_services | set(target_sids)).intersection(ctrl.services)
         self._pending_services.clear()
+        now = time.monotonic()
+        target_ids = {sid for sid in target_ids if not self._rejection_cooling(sid, now)}
 
         if not target_ids:
             self._pending_rx_only.clear()
@@ -1094,6 +1180,7 @@ class OnlineClosedLoopRunner:
         target_sids = sorted(
             target_ids,
             key=lambda sid: (
+                sid in self._rx_failed_paths and sid in self._last_reroute_at,
                 sid not in self._pending_topology_events,
                 sid not in broken_sids,
                 service_priority_key(ctrl.services[sid], ctrl.priority_policy),
@@ -1121,6 +1208,13 @@ class OnlineClosedLoopRunner:
                         by_index[event.index] = event
                 related_events = sorted(by_index.values(), key=lambda event: event.index)
             work_order_events = self._work_order_events(related_events, ctrl, chunk)
+            ctrl.failed_paths = self._rx_failed_paths
+            ctrl.failed_node_sequences = self._rx_failed_node_seqs
+            ctrl.rx_degraded_paths.clear()
+            for sid in chunk:
+                path = ctrl.active_paths.get(sid)
+                if sid in self._pending_rx and path and self._rx_windows.get(sid, (None, 0))[0] == path:
+                    ctrl.rx_degraded_paths[sid] = path
             work_order = self.ops_agent.diagnose(
                 ctrl,
                 work_order_id=wo_id,
@@ -1129,13 +1223,10 @@ class OnlineClosedLoopRunner:
                 target_service_ids=chunk,
                 newly_added_ids=newly_added,
             )
-            ctrl.rx_degraded_paths.clear()
             for item in work_order.affected_services:
                 sid = item["serviceId"]
-                path = ctrl.active_paths.get(sid)
                 rx_reasons = self._pending_rx.pop(sid, None)
-                if rx_reasons and item["currentPathValid"] and path and self._rx_windows.get(sid, (None, 0))[0] == path:
-                    ctrl.rx_degraded_paths[sid] = path
+                if rx_reasons and item["currentPathValid"] and sid in ctrl.rx_degraded_paths:
                     triggered_rx.add(sid)
                     item["currentPathValid"] = False
                     item["impactRole"] = "RX_ACTUAL_DEGRADED"
@@ -1179,6 +1270,7 @@ class OnlineClosedLoopRunner:
                         record["waitCode"] = confirmation["code"]
                 elif submission["result"] == "deferred":
                     record["waitCode"] = submission["errorCode"]
+                self._track_rejection(submission)
 
                 # 剩余路径可能依赖本次变更释放的带宽，须以平台快照重新决策。
                 unsubmitted = [remaining_sid for remaining_sid, _ in pending_paths[idx + 1 :]]
@@ -1190,7 +1282,7 @@ class OnlineClosedLoopRunner:
                 self._snapshot_required = True
                 if "waitCode" not in record:
                     try:
-                        ctrl = self.sync_snapshot()
+                        ctrl = self.sync_snapshot(refresh_background=False)
                     except SimulatorAPIError as exc:
                         if exc.code not in SIMULATION_WAIT_CODES:
                             raise
@@ -1221,10 +1313,48 @@ class OnlineClosedLoopRunner:
         self.tick_logs.append(tick_record)
         return tick_record
 
-    def _poll_events(self) -> dict[str, Any]:
-        return self.client.poll_events(
-            since_ts_us=self.since_ts_us, limit=100, agent_id=self.ops_agent.agent_id,
-        )
+    def _collect_event_pages(self, enqueue) -> None:
+        while not self._event_stop.is_set():
+            response = self.client.poll_events(
+                since_ts_us=self._event_poll_cursor, limit=EVENT_PAGE_SIZE, agent_id=self.ops_agent.agent_id,
+            )
+            events = response.get("events") or []
+            cursor = max(
+                int(response.get("nextSinceTsUs") or 0),
+                max((int(event.get("tsUs") or 0) for event in events), default=0),
+            )
+            for event in events:
+                enqueue(event)
+            advanced = cursor > self._event_poll_cursor
+            self._event_poll_cursor = max(self._event_poll_cursor, cursor)
+            if len(events) < EVENT_PAGE_SIZE or not advanced:
+                return
+
+    def _poll_events_in_background(self) -> None:
+        while not self._event_stop.is_set():
+            started = time.monotonic()
+            try:
+                self._collect_event_pages(self._event_queue.put)
+            except SimulatorAPIError as exc:
+                self._event_queue.put(exc)
+            else:
+                self._initial_events_ready.set()
+            finally:
+                self._first_event_poll.set()
+            elapsed = time.monotonic() - started
+            self._event_stop.wait(max(0.05, EVENT_POLL_INTERVAL_SEC - elapsed))
+
+    def _drain_event_queue(self) -> SimulatorAPIError | None:
+        error = None
+        while True:
+            try:
+                item = self._event_queue.get_nowait()
+            except Empty:
+                return error
+            if isinstance(item, SimulatorAPIError):
+                error = item
+            else:
+                self._buffered_events.append(item)
 
     def run(
         self,
@@ -1247,6 +1377,7 @@ class OnlineClosedLoopRunner:
             if start_receipt.get("t0TsUs") is not None:
                 self.t0_ts_us = int(start_receipt["t0TsUs"])
                 self.since_ts_us = max(0, self.t0_ts_us - 1)
+                self._event_poll_cursor = self.since_ts_us
 
         trace_file: Path | None = None
         if self.config.out_dir is not None:
@@ -1254,32 +1385,22 @@ class OnlineClosedLoopRunner:
             trace_file = self.config.out_dir / "online_trace.jsonl"
             trace_file.write_text("", encoding="utf-8")
 
-        ticks_executed = 0
-        for tick_idx in range(1, self.config.max_ticks + 1):
-            if (
-                self.config.duration_sec is not None
-                and (time.perf_counter() - t_start) >= self.config.duration_sec
-            ):
-                break
-            ticks_executed += 1
-            rec = self.run_once(tick_idx=tick_idx, is_initial_tick=(tick_idx == 1))
-            if trace_file is not None and (rec["acted"] or "waitCode" in rec or "pathConfirmation" in rec):
-                with trace_file.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-            if (
-                self.config.stop_when_no_active_services
-                and "waitCode" not in rec
-                and self.service_status
-                and all(st in {"stopped", "finished"} for st in self.service_status.values())
-            ):
-                break
-
-            delay = self.config.poll_interval_sec
-            if "waitCode" in rec:
-                delay = max(delay, STATUS_POLL_MIN_SEC)
-            if tick_idx < self.config.max_ticks and delay > 0:
-                time.sleep(delay)
+        if self.config.poll_interval_sec <= 0:
+            ticks_executed = self._run_ticks(t_start, trace_file)
+        else:
+            self._event_stop.clear()
+            self._first_event_poll.clear()
+            self._initial_events_ready.clear()
+            self._event_thread = Thread(target=self._poll_events_in_background, name="b03-events", daemon=True)
+            self._event_thread.start()
+            try:
+                self._first_event_poll.wait(timeout=self.config.duration_sec)
+                ticks_executed = self._run_ticks(t_start, trace_file)
+            finally:
+                self._event_stop.set()
+                self._event_thread.join()
+                self._drain_event_queue()
+                self._event_thread = None
 
         accepted_count = sum(1 for s in self.submission_logs if s.get("result") == "accepted")
         deferred_count = sum(1 for s in self.submission_logs if s.get("result") == "deferred")
@@ -1320,3 +1441,34 @@ class OnlineClosedLoopRunner:
             "traceFile": str(trace_file) if trace_file is not None else None,
         }
         return summary
+
+    def _run_ticks(self, t_start: float, trace_file: Path | None) -> int:
+        ticks_executed = 0
+        for tick_idx in range(1, self.config.max_ticks + 1):
+            if (
+                self.config.duration_sec is not None
+                and (time.perf_counter() - t_start) >= self.config.duration_sec
+            ):
+                break
+            ticks_executed += 1
+            rec = self.run_once(tick_idx=tick_idx, is_initial_tick=(tick_idx == 1))
+            if trace_file is not None and (
+                rec["acted"] or "waitCode" in rec or "pathConfirmation" in rec or "eventPollError" in rec
+            ):
+                with trace_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+            if (
+                self.config.stop_when_no_active_services
+                and "waitCode" not in rec
+                and self.service_status
+                and all(st in {"stopped", "finished"} for st in self.service_status.values())
+            ):
+                break
+
+            delay = self.config.poll_interval_sec
+            if "waitCode" in rec:
+                delay = max(delay, STATUS_POLL_MIN_SEC)
+            if tick_idx < self.config.max_ticks and delay > 0:
+                time.sleep(delay)
+        return ticks_executed

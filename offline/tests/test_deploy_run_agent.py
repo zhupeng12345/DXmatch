@@ -23,7 +23,7 @@ class TestDeploymentSupervisor(unittest.TestCase):
             "B03_UI_URL", "B03_SIM_URL", "B03_OPEN_TOKEN", "B03_LLM_URL", "B03_LLM_KEY", "B03_LLM_MODEL",
             "B03_CAPACITY_MODE", "B03_PRIORITY_POLICY", "B03_HEADROOM",
         ), "test")
-        environment.update(B03_RX_TRIGGER="1", B03_RX_REROUTE_COOLDOWN="90")
+        environment.update(B03_RX_TRIGGER="1", B03_RX_REROUTE_COOLDOWN="90", B03_PARALLEL_SERVICE_DETAILS="1")
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "output"
             with (
@@ -42,6 +42,7 @@ class TestDeploymentSupervisor(unittest.TestCase):
             for command in commands:
                 self.assertIn("--enable-rx-trigger", command)
                 self.assertEqual(command[command.index("--rx-reroute-cooldown") + 1], "90")
+                self.assertEqual(command[command.index("--detail-workers") + 1], "12")
             destinations = [Path(command[command.index("--out-dir") + 1]) for command in commands]
             self.assertEqual(destinations, [
                 output / "instance-a-100", output / "instance-a-100/restart-01", output / "instance-b-200",

@@ -37,6 +37,22 @@ class RemoteOpsAgent(OpsAgent):
             "capacity_mode": controller.capacity_mode,
             "priority_policy": controller.priority_policy,
             "bandwidth_headroom": controller.ledger.bandwidth_headroom,
+            "search_options": {
+                name: getattr(controller, name)
+                for name in (
+                    "allow_shared_bottleneck_relief", "exclude_current_path", "load_aware_ranking",
+                    "max_hops", "max_expansions", "max_candidates", "transit_node_types",
+                    "preserve_endpoint_attachments",
+                )
+            },
+            "failed_paths": {sid: sorted(controller.failed_paths.get(sid, ())) for sid in target_service_ids},
+            "failed_node_sequences": {
+                sid: sorted(controller.failed_node_sequences.get(sid, ())) for sid in target_service_ids
+            },
+            "rx_degraded_paths": {
+                sid: controller.rx_degraded_paths[sid] for sid in target_service_ids
+                if sid in controller.rx_degraded_paths
+            },
             "state_version": controller.state_version,
             "work_order_id": work_order_id,
             "time_sec": time_sec,
@@ -73,7 +89,17 @@ def diagnose_snapshot(body, ops_agent=None):
         NetworkGraph(body["scenario"], {}, nodes, links), services,
         capacity_mode=body["capacity_mode"], priority_policy=body["priority_policy"],
         bandwidth_headroom=body["bandwidth_headroom"],
+        **body.get("search_options", {}),
     )
+    ctrl.failed_paths = {
+        sid: {tuple(path) for path in paths} for sid, paths in body.get("failed_paths", {}).items()
+    }
+    ctrl.failed_node_sequences = {
+        sid: {tuple(path) for path in paths} for sid, paths in body.get("failed_node_sequences", {}).items()
+    }
+    ctrl.rx_degraded_paths = {
+        sid: tuple(path) for sid, path in body.get("rx_degraded_paths", {}).items()
+    }
     ctrl.state_version = body["state_version"]
     for sid, path in body["paths"].items():
         if path:

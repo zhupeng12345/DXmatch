@@ -748,6 +748,11 @@ class TestM4OnlineAdapter(unittest.TestCase):
         client = self._multi_service_client()
         runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(bandwidth_headroom=0.03))
         ctrl = runner.sync_snapshot()
+        ctrl.allow_shared_bottleneck_relief = True
+        ctrl.exclude_current_path = True
+        ctrl.failed_paths["TSV0002"] = {("L1",)}
+        self.assertEqual(ctrl.max_hops, 20)
+        self.assertEqual(ctrl.max_expansions, 12000)
         server = ThreadingHTTPServer(("127.0.0.1", 0), OpsRequestHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -765,6 +770,7 @@ class TestM4OnlineAdapter(unittest.TestCase):
         assessments = [item.pop("teammateRouteAssessment") for item in remote_order["affectedServices"]]
         self.assertEqual(remote_order, local)
         self.assertTrue(all(item["engine"] == "teammate.qos_route" for item in assessments))
+        self.assertEqual(assessments[0]["capacitySearch"]["status"], ctrl.find_paths("TSV0002")["searchStatus"])
 
     def test_rx_confirmation_and_cooldown_preserve_an_active_path(self) -> None:
         state = _MockOfficialSimulatorState(self.project_root)
@@ -1205,6 +1211,7 @@ class TestM4OnlineAdapter(unittest.TestCase):
             {"serviceId": "TSV0010", "category": "test", "status": "running", "priority": 6,
              "srcNodeId": "N1", "dstNodeId": "N2", "requirement": {"bandwidthBps": 5}},
         ]
+        services.append(services[0] | {"serviceId": "BGV0002"})
         client.get_services.return_value = services
         client.get_service_detail.side_effect = lambda sid, *, agent_id: {
             **next(s for s in services if s["serviceId"] == sid),
@@ -1222,21 +1229,125 @@ class TestM4OnlineAdapter(unittest.TestCase):
         )
         with patch("b03_offline.online_adapter.time.monotonic", return_value=0.0) as clock:
             runner.run_once(tick_idx=1)
-            # 初始全量快照：BG0001 + TSV0010 = 2 次 detail
-            self.assertEqual(client.get_service_detail.call_count, 2)
+            self.assertEqual(client.get_service_detail.call_count, 3)
             # 模拟 TSV0010 因非 RX（容量超载）在 _pending_services 排队，同时曾进入 _pending_rx
             runner._pending_services.add("TSV0010")
             runner._pending_rx["TSV0010"] = ["RX_DELAY"]
             clock.return_value = 12.0
             r2 = runner.run_once(tick_idx=2)
-            # 静默 RX 刷新：复用 BG0001 缓存，仅拉 TSV0010（+1 次 = 3 次），且 TSV0010 不被误删！
-            self.assertEqual(client.get_service_detail.call_count, 3)
+            # 静默 RX 刷新只读取 TSV0010，且不丢弃等待中的容量工单。
+            self.assertEqual(client.get_service_detail.call_count, 4)
             self.assertTrue(r2["acted"])
             self.assertEqual(r2["targetServiceIds"], ["TSV0010"])
-            # 有链路参数事件到达时：必须全量刷新 BG0001 + TSV0010（+2 次 = 5 次）
+            # 拓扑变化时刷新所有在运行业务的路径。
             clock.return_value = 15.0
             runner.run_once(tick_idx=3)
-            self.assertEqual(client.get_service_detail.call_count, 5)
+            self.assertEqual(client.get_service_detail.call_count, 7)
+
+            client.poll_events.side_effect = [
+                {"events": [{"type": "service_state_changed", "payload": {"serviceId": "TSV0010", "pathChanged": True}}]},
+                {"events": [{"type": "service_state_changed", "payload": {"serviceId": "BG0001"}}]},
+            ]
+            runner._snapshot_required = True
+            runner.run_once(tick_idx=4)
+            self.assertEqual(client.get_service_detail.call_count, 8)
+            runner.run_once(tick_idx=5)
+            self.assertEqual(client.get_service_detail.call_count, 10)
+
+    def test_daemon_drains_startup_pages_and_polls_during_snapshot_and_decision(self) -> None:
+        client = self._multi_service_client()
+        client.base_url = "http://simulator.test"
+        client.api_call_count = client.retry_count = client.rate_limit_hits = 0
+        snapshot_started, event_during_snapshot = threading.Event(), threading.Event()
+        decision_started, event_during_decision = threading.Event(), threading.Event()
+        startup = [{"eventId": f"start-{i}", "tsUs": i} for i in range(1, 270)]
+        polls = []
+        original_topology = client.get_topology.return_value
+
+        def poll(*, since_ts_us, limit, **_):
+            polls.append((since_ts_us, threading.current_thread().name))
+            if since_ts_us < 269:
+                rows = startup[since_ts_us : since_ts_us + limit]
+                return {"events": rows, "nextSinceTsUs": rows[-1]["tsUs"]}
+            if since_ts_us == 269 and snapshot_started.is_set():
+                event_during_snapshot.set()
+                return {"events": [{"eventId": "during-snapshot", "tsUs": 270}]}
+            if since_ts_us == 270 and decision_started.is_set():
+                event_during_decision.set()
+                return {"events": [{"eventId": "during-decision", "tsUs": 271}]}
+            return {"events": []}
+
+        def topology(**_):
+            snapshot_started.set()
+            self.assertTrue(event_during_snapshot.wait(2))
+            return original_topology
+
+        test = self
+
+        class BlockingBackend(RuleDecisionBackend):
+            def run(self, work_order, runtime):
+                decision_started.set()
+                test.assertTrue(event_during_decision.wait(2))
+                return super().run(work_order, runtime)
+
+        client.poll_events.side_effect = poll
+        client.get_topology.side_effect = topology
+        runner = OnlineClosedLoopRunner(
+            client, BlockingBackend(), config=OnlineRunnerConfig(max_ticks=3, poll_interval_sec=0.02),
+        )
+        with patch("b03_offline.online_adapter.EVENT_POLL_INTERVAL_SEC", 0.05):
+            runner.run()
+        self.assertEqual([cursor for cursor, _ in polls[:3]], [0, 100, 200])
+        self.assertTrue(all(name == "b03-events" for _, name in polls))
+        self.assertEqual(runner.tick_logs[0]["eventsCount"], 269)
+        self.assertEqual(runner.since_ts_us, 271)
+        self.assertIsNone(runner._event_thread)
+
+    def test_mismatch_and_reject_cool_down_without_retrying_the_same_node_sequence(self) -> None:
+        for result in ("mismatch", "rejected"):
+            with self.subTest(result=result):
+                client = self._multi_service_client()
+                client.get_topology.return_value["nodes"].append({"nodeId": "N3", "nodeType": "ground"})
+                for lid, start, end in (("L2", "N1", "N2"), ("L3", "N1", "N3"), ("L4", "N3", "N2")):
+                    client.get_links.return_value.append({
+                        "linkId": lid, "srcNodeId": start, "dstNodeId": end,
+                        "params": {"bandwidthBps": 10},
+                    })
+                services = {s["serviceId"]: s for s in client.get_services.return_value}
+                paths = {}
+
+                def get_path(sid, **_):
+                    return {"segments": [{"type": "link", "id": lid} for lid in paths.get(sid, ())]}
+
+                client.get_service_detail.side_effect = lambda sid, **_: {
+                    **services[sid], "path": get_path(sid),
+                }
+                client.get_service_path.side_effect = get_path
+                client.next_request_id.side_effect = (f"req-{i}" for i in range(10))
+
+                def submit(*, service_id, link_ids, **_):
+                    if service_id == "TSV0002" and tuple(link_ids) == ("L1",):
+                        return {"result": "accepted" if result == "mismatch" else "rejected"}
+                    paths[service_id] = list(link_ids)
+                    return {"result": "accepted"}
+
+                client.set_service_path.side_effect = submit
+                runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                    max_work_orders_per_tick=1, defer_cooldown_sec=10, enable_rx_trigger=True,
+                    rx_check_interval_sec=1, congestion_relief=True,
+                ))
+                with patch("b03_offline.online_adapter.time.monotonic", return_value=0) as clock:
+                    first = runner.run_once(tick_idx=1)
+                    self.assertEqual(first["workOrders"][0]["serviceIds"], ["TSV0002"])
+                    self.assertEqual(runner._rx_failed_paths["TSV0002"], {("L1",)})
+                    self.assertEqual(runner._rx_failed_node_seqs["TSV0002"], {("N1", "N2")})
+                    clock.return_value = 2
+                    next_tick = runner.run_once(tick_idx=2)
+                    self.assertEqual(next_tick["workOrders"][0]["serviceIds"], ["TSV0003"])
+                    clock.return_value = 11
+                    retry = runner.run_once(tick_idx=3)
+                    self.assertEqual(retry["workOrders"][0]["serviceIds"], ["TSV0002"])
+                    self.assertEqual(retry["submissions"][0]["linkIds"], ["L3", "L4"])
 
 
 if __name__ == "__main__":

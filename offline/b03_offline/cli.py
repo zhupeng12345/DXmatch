@@ -443,7 +443,9 @@ def _build_parser() -> argparse.ArgumentParser:
     online_cmd.add_argument("--prioritize-topology-events", action="store_true", help="优先派发当前路径受拓扑事件影响的业务")
     online_cmd.add_argument("--poll-events-during-confirmation", action="store_true", help="等待路径生效时继续轮询并暂存事件")
     online_cmd.add_argument("--parallel-service-details", action="store_true", help="使用并发请求读取业务详情")
-    online_cmd.add_argument("--detail-workers", type=int, default=2, help="并发读取业务详情的线程数（默认 2，建议 4-6）")
+    online_cmd.add_argument("--detail-workers", type=int, default=12, help="并发读取业务详情的线程数（默认 12）")
+    online_cmd.add_argument("--max-hops", type=int, default=20, help="最大允许跳数（默认 20）")
+    online_cmd.add_argument("--max-expansions", type=int, default=12000, help="搜索预算上限（默认 12000）")
     online_cmd.add_argument(
         "--congestion-relief",
         action="store_true",
@@ -659,6 +661,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     priority_policy=args.priority_policy,
                     poll_interval_sec=args.poll_interval,
                     max_ticks=args.max_ticks,
+                    max_hops=args.max_hops,
+                    max_expansions=args.max_expansions,
                     duration_sec=args.duration_sec,
                     enable_rx_trigger=args.enable_rx_trigger,
                     out_dir=out_dir,

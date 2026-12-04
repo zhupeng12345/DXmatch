@@ -80,6 +80,34 @@ class TestP3DualAgentBenchmark(unittest.TestCase):
         self.assertEqual(report["backendStats"]["llmCalls"], report["toolCallCount"])
         self.assertEqual(report["executedIllegalMutations"], 0)
 
+    def test_model_input_omits_route_payload_but_tools_keep_full_route(self) -> None:
+        class RecordingBackend(MockLLMBackend):
+            def _chat_completion(self, messages):
+                self.last_messages = list(messages)
+                return super()._chat_completion(messages)
+
+        case = next(case for case in load_benchmark_cases(self.cases_path)
+                    if case["caseId"] == "case-01-tsv0001-degrade-reroute")
+        ctrl, events, service_ids, added, _ = _prepare_case_environment(case, self.project_root)
+        order = OpsAgent().diagnose(
+            ctrl, work_order_id="compact", time_sec=case["eventTimeSec"], events=events,
+            target_service_ids=service_ids, newly_added_ids=added,
+        )
+        order.affected_services[0]["teammateRouteAssessment"] = {
+            "capacitySearch": {"status": "FOUND"},
+            "alternatives": [{"links": ["L1"] * 20}],
+        }
+        model = RecordingBackend()
+        model.stop_after_decisions = True
+        report = ResCtlAgent(model).handle_work_order(order, ctrl)
+        prompt = json.loads(model.last_messages[1]["content"].split("\n", 1)[1])
+        self.assertNotIn("currentPath", prompt["affectedServices"][0])
+        self.assertNotIn("teammateRouteAssessment", prompt["affectedServices"][0])
+        tool_message = next(m for m in model.last_messages if m.get("name") == "find_paths")
+        candidate = json.loads(tool_message["content"])["candidates"][0]
+        self.assertEqual(set(candidate), {"candidateId", "linkIds"})
+        self.assertTrue(report["decisions"][service_ids[0]]["linkIds"])
+
     def test_tool_runtime_hard_guards_reject_illegal_llm_actions(self) -> None:
         """硬校验守门测试：劣化旧路拒绝 keep_path、虚构 candidate_id 拒绝、过期候选拒绝，零非法状态污染。"""
         cases = load_benchmark_cases(self.cases_path)

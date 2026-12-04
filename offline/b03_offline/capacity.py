@@ -17,7 +17,14 @@ from typing import Any, Callable, Sequence
 
 from .data_loader import Service
 from .graph import NetworkGraph
-from .path_search import SEARCH_STATUS_FOUND, SEARCH_STATUS_NO_PATH, SearchResult, search_feasible_paths
+from .path_search import (
+    NARROW_LINK_BPS,
+    SEARCH_STATUS_FOUND,
+    SEARCH_STATUS_LIMITED,
+    SEARCH_STATUS_NO_PATH,
+    SearchResult,
+    search_feasible_paths,
+)
 from .qos import evaluate_path
 
 CAPACITY_MODE_UNDIRECTED = "undirected_shared"
@@ -375,6 +382,7 @@ class CapacityController:
         exclude_current_path: bool = False,
         allow_shared_bottleneck_relief: bool = False,
         load_aware_ranking: bool = False,
+        preserve_endpoint_attachments: bool = False,
     ) -> None:
         self.graph = graph
         self.services = dict(services)
@@ -387,11 +395,14 @@ class CapacityController:
         self.exclude_current_path = exclude_current_path
         self.allow_shared_bottleneck_relief = allow_shared_bottleneck_relief
         self.load_aware_ranking = load_aware_ranking
+        self.preserve_endpoint_attachments = preserve_endpoint_attachments
 
         self.ledger = CapacityLedger(capacity_mode=capacity_mode, bandwidth_headroom=bandwidth_headroom)
         self.active_paths: dict[str, tuple[str, ...] | None] = {sid: None for sid in self.services}
         self.active_nodes: dict[str, tuple[str, ...]] = {sid: () for sid in self.services}
         self.rx_degraded_paths: dict[str, tuple[str, ...]] = {}
+        self.failed_paths: dict[str, set[tuple[str, ...]]] = {}
+        self.failed_node_sequences: dict[str, set[tuple[str, ...]]] = {}
         self.state_version: int = 1
         self._candidate_seq: int = 0
         self._candidates: dict[str, StoredCandidate] = {}
@@ -408,6 +419,9 @@ class CapacityController:
             if slot not in seen:
                 seen.append(slot)
         return seen
+
+    def _narrow_link_count(self, link_ids: Sequence[str]) -> int:
+        return sum(self.graph.links[lid].params.bandwidth_bps < NARROW_LINK_BPS for lid in link_ids)
 
     def _path_load_stats(
         self,
@@ -450,7 +464,7 @@ class CapacityController:
             sum_util += util
         return overloaded, max_util, non_shared_max_util, max_duplex_util, sum_util
 
-    def find_paths(self, service_id: str) -> dict[str, Any]:
+    def find_paths(self, service_id: str, *, register_candidates: bool = True) -> dict[str, Any]:
         """查询业务当前状态、超限项与当前剩余容量下的可行候选（绑定 stateVersion）。"""
         if service_id not in self.services:
             return {"ok": False, "error": "SERVICE_NOT_FOUND", "message": f"未知业务: {service_id}"}
@@ -464,22 +478,47 @@ class CapacityController:
         )
         current_eval = current_eval_obj.to_dict() if current_eval_obj else None
 
-        avail_fn = self.ledger.make_available_bw_fn(self.graph, exclude_service_id=service_id)
+        ledger_available = self.ledger.make_available_bw_fn(self.graph, exclude_service_id=service_id)
+        attachments: dict[str, str] = {}
+        if self.preserve_endpoint_attachments and cur_links and len(cur_nodes) == len(cur_links) + 1:
+            access = (self.graph.links.get(cur_links[0]), self.graph.links.get(cur_links[-1]))
+            if all(edge is not None and edge.params.bandwidth_bps >= NARROW_LINK_BPS for edge in access):
+                for endpoint, neighbor, link in zip(
+                    (svc.src_node_id, svc.dst_node_id), (cur_nodes[1], cur_nodes[-2]), access, strict=True,
+                ):
+                    node = self.graph.nodes.get(neighbor)
+                    if link.status == "up" and node is not None and node.status == "online":
+                        attachments[endpoint] = neighbor
+
+        def avail_fn(lid: str, u: str, v: str) -> int:
+            # Keep healthy wide access switches while seeking relief. Narrow
+            # access links can still be replaced by a wider alternative.
+            if (u in attachments and attachments[u] != v) or (v in attachments and attachments[v] != u):
+                return -1
+            return ledger_available(lid, u, v)
         degraded_path = self.rx_degraded_paths.get(service_id)
-        excluded_paths = {degraded_path} if degraded_path else set()
+        excluded_paths = set(self.failed_paths.get(service_id, ()))
+        excluded_nodes = set(self.failed_node_sequences.get(service_id, ()))
+        if degraded_path:
+            excluded_paths.add(degraded_path)
+            if cur_nodes:
+                excluded_nodes.add(cur_nodes)
         if self.exclude_current_path and cur_links:
             excluded_paths.add(cur_links)
 
         search_k = max(self.max_candidates * 4, 12) if (self.load_aware_ranking or self.allow_shared_bottleneck_relief) else self.max_candidates
-        search_res: SearchResult = search_feasible_paths(
-            self.graph,
-            svc,
+        search_options = dict(
             max_candidates=search_k,
             max_expansions=self.max_expansions,
             max_hops=self.max_hops,
             transit_node_types=self.transit_node_types,
-            available_bw_fn=avail_fn,
             exclude_link_sequences=excluded_paths,
+            exclude_node_sequences=excluded_nodes,
+            prefer_wide_links=self.load_aware_ranking,
+            unique_node_sequences=bool(degraded_path),
+        )
+        search_res: SearchResult = search_feasible_paths(
+            self.graph, svc, available_bw_fn=avail_fn, **search_options,
         )
 
         cur_slots = set(self._path_slots(cur_links, cur_nodes)) if (cur_links and cur_nodes) else set()
@@ -495,7 +534,7 @@ class CapacityController:
         # 仅返回能严格减少超载槽位数且不制造任何新超载槽位的核心绕行候选。
         if (
             self.allow_shared_bottleneck_relief
-            and search_res.status == SEARCH_STATUS_NO_PATH
+            and search_res.status in {SEARCH_STATUS_NO_PATH, SEARCH_STATUS_LIMITED}
             and cur_slots
             and cur_stats[0] >= 1
         ):
@@ -509,25 +548,19 @@ class CapacityController:
                 return strict_avail
 
             relief_res = search_feasible_paths(
-                self.graph,
-                svc,
-                max_candidates=search_k,
-                max_expansions=self.max_expansions,
-                max_hops=self.max_hops,
-                transit_node_types=self.transit_node_types,
-                available_bw_fn=_delta_avail_fn,
-                exclude_link_sequences=excluded_paths,
+                self.graph, svc, available_bw_fn=_delta_avail_fn, **search_options,
             )
             if relief_res.status == SEARCH_STATUS_FOUND:
                 improved = []
                 for cand in relief_res.candidates:
                     ev_c = cand.evaluation
-                    c_over, c_max, c_ns_max, c_dup, c_sum = self._path_load_stats(
+                    c_over, _, c_ns_max, c_dup, c_sum = self._path_load_stats(
                         service_id, ev_c.link_ids, ev_c.node_ids, shared_slots=cur_slots
                     )
+                    narrow_links = self._narrow_link_count(ev_c.link_ids) if self.load_aware_ranking else 0
                     # 必须严格减少超载槽位数，且所有新引入槽位（非共用）绝不超载（<= 1.0）
                     if c_over < cur_stats[0] and c_ns_max <= 1.0 + 1e-9:
-                        improved.append((c_over, round(c_ns_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
+                        improved.append((narrow_links, c_over, round(c_ns_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
                 if improved:
                     improved.sort(
                         key=lambda x: (
@@ -535,12 +568,13 @@ class CapacityController:
                             x[1],
                             x[2],
                             x[3],
-                            x[4].evaluation.metrics.delay_ms if x[4].evaluation.metrics else float("inf"),
-                            len(x[4].evaluation.link_ids),
-                            x[4].evaluation.link_ids,
+                            x[4],
+                            x[5].evaluation.metrics.delay_ms if x[5].evaluation.metrics else float("inf"),
+                            len(x[5].evaluation.link_ids),
+                            x[5].evaluation.link_ids,
                         )
                     )
-                    selected_candidates = [x[4] for x in improved[: self.max_candidates]]
+                    selected_candidates = [x[5] for x in improved[: self.max_candidates]]
                     search_res = SearchResult(
                         status=SEARCH_STATUS_FOUND,
                         candidates=tuple(selected_candidates),
@@ -555,7 +589,7 @@ class CapacityController:
                     )
                     used_delta_relief = True
 
-        elif selected_candidates and self.load_aware_ranking:
+        if not used_delta_relief and selected_candidates and self.load_aware_ranking:
             ranked = []
             for cand in selected_candidates:
                 ev_c = cand.evaluation
@@ -573,7 +607,8 @@ class CapacityController:
                 ):
                     if c_max >= cur_stats[1] - 0.02:
                         continue
-                ranked.append((c_over, round(c_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
+                narrow_links = self._narrow_link_count(ev_c.link_ids)
+                ranked.append((c_over, narrow_links, round(c_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
             if ranked:
                 ranked.sort(
                     key=lambda x: (
@@ -581,12 +616,13 @@ class CapacityController:
                         x[1],
                         x[2],
                         x[3],
-                        x[4].evaluation.metrics.delay_ms if x[4].evaluation.metrics else float("inf"),
-                        len(x[4].evaluation.link_ids),
-                        x[4].evaluation.link_ids,
+                        x[4],
+                        x[5].evaluation.metrics.delay_ms if x[5].evaluation.metrics else float("inf"),
+                        len(x[5].evaluation.link_ids),
+                        x[5].evaluation.link_ids,
                     )
                 )
-                selected_candidates = [x[4] for x in ranked[: self.max_candidates]]
+                selected_candidates = [x[5] for x in ranked[: self.max_candidates]]
             elif degraded_path and self.allow_shared_bottleneck_relief:
                 selected_candidates = []
                 search_res = SearchResult(
@@ -603,6 +639,13 @@ class CapacityController:
                 )
         else:
             selected_candidates = selected_candidates[: self.max_candidates]
+
+        if not register_candidates:
+            return {
+                "searchStatus": search_res.status,
+                "failureReason": search_res.failure_reason,
+                "candidateCount": len(selected_candidates),
+            }
 
         issued: list[dict[str, Any]] = []
         if search_res.status == SEARCH_STATUS_FOUND and selected_candidates:

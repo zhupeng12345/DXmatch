@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 from pathlib import Path
 
 from b03_offline.capacity import (
@@ -29,6 +31,7 @@ from b03_offline.data_loader import (
     find_project_root,
 )
 from b03_offline.graph import NetworkGraph
+from b03_offline.path_search import search_feasible_paths
 from b03_offline.replay import (
     ReplayConfig,
     TimelineReplayer,
@@ -409,6 +412,19 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         self.assertEqual(cand["linkIds"], ["L_ACC", "L_ALT1", "L_ALT2", "L_OUT"])
         self.assertTrue(cand.get("deltaRelief"))
 
+        limited = build_ctrl(relief=True)
+        with patch("b03_offline.capacity.search_feasible_paths") as search:
+            def exhaust_strict_phase(*args, **kwargs):
+                result = search_feasible_paths(*args, **kwargs)
+                if search.call_count == 1:
+                    return replace(result, status="SEARCH_LIMITED", budget_exhausted=True)
+                return result
+
+            search.side_effect = exhaust_strict_phase
+            candidates = limited.find_paths("TSV1")["candidates"]
+            self.assertTrue(candidates[0]["deltaRelief"])
+            self.assertEqual(search.call_count, 2)
+
         applied = relief_ctrl.apply_path("TSV1", cand["candidateId"], "req-relief-1")
         self.assertTrue(applied["accepted"])
         self.assertTrue(applied["deltaRelief"])
@@ -420,6 +436,52 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         # 再次寻路：已只剩 1 条无法逃离的必经接入超载，必须返回空候选（零无意义震荡）
         second_fp = relief_ctrl.find_paths("TSV1")
         self.assertEqual(second_fp["candidates"], [])
+
+    def test_rx_blacklist_excludes_parallel_and_history_before_ranking_for_wide_paths(self) -> None:
+        svc = _make_service("TSV1", "U1", "U2", 50_000, priority=8, category="test")
+        links = {}
+        for lid, src, dst, bw, delay in (
+            ("OLD", "U1", "U2", 200_000, 1),
+            ("PARALLEL", "U1", "U2", 10_000_000, 1),
+            ("FAILED1", "U1", "G1", 10_000_000, 1),
+            ("FAILED2", "G1", "U2", 10_000_000, 1),
+            ("NARROW1", "U1", "G2", 200_000, 1),
+            ("NARROW2", "G2", "U2", 10_000_000, 1),
+            ("WIDE1", "U1", "G3", 10_000_000, 6),
+            ("WIDE2", "G3", "U2", 10_000_000, 6),
+        ):
+            links[lid] = Link(lid, "uhf" if bw < 1_000_000 else "fiber", src, dst, LinkParams(delay, 1, bw, 0, 0))
+        nodes = _mini_nodes()
+        nodes["G3"] = replace(nodes["G2"], node_id="G3")
+        ctrl = CapacityController(NetworkGraph("rx", {}, nodes, links), {"TSV1": svc}, load_aware_ranking=True)
+        ctrl.active_paths["TSV1"] = ("OLD",)
+        ctrl.active_nodes["TSV1"] = ("U1", "U2")
+        ctrl.rx_degraded_paths["TSV1"] = ("OLD",)
+        ctrl.failed_paths["TSV1"] = {("FAILED1", "FAILED2")}
+        ctrl.failed_node_sequences["TSV1"] = {("U1", "G1", "U2")}
+        paths = ctrl.find_paths("TSV1")["candidates"]
+        self.assertEqual([p["linkIds"] for p in paths], [["WIDE1", "WIDE2"], ["NARROW1", "NARROW2"]])
+
+    def test_healthy_online_access_switches_are_retained_during_congestion_relief(self) -> None:
+        service = _make_service("TSV1", "U1", "U2", 50_000, priority=8, category="test")
+        nodes = _mini_nodes()
+        links = {
+            lid: Link(lid, "fiber", src, dst, LinkParams(1, 1, 10_000_000, 0, 0))
+            for lid, src, dst in (
+                ("IN", "U1", "G1"), ("OUT", "G1", "U2"),
+                ("OTHER_IN", "U1", "G2"), ("OTHER_OUT", "G2", "U2"),
+            )
+        }
+        ctrl = CapacityController(
+            NetworkGraph("endpoint-switches", {}, nodes, links), {"TSV1": service},
+            exclude_current_path=True, preserve_endpoint_attachments=True,
+        )
+        ctrl.active_paths["TSV1"] = ("IN", "OUT")
+        ctrl.active_nodes["TSV1"] = ("U1", "G1", "U2")
+        self.assertEqual(ctrl.find_paths("TSV1")["candidates"], [])
+        ctrl.graph.links["IN"].params.bandwidth_bps = 220_000
+        result = ctrl.find_paths("TSV1")
+        self.assertEqual(result["candidates"][0]["linkIds"], ["OTHER_IN", "OTHER_OUT"])
 
     def test_air_relay_node_allowed_in_default_transit_types(self) -> None:
         """默认中转节点类型必须包含 air（空中通信中继），防止地面断链或拥塞时漏掉空基逃生通道。"""
