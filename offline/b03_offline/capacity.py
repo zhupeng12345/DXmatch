@@ -90,6 +90,10 @@ class CapacityLedger:
             return sum(bucket.values())
         return sum(bw for sid, bw in bucket.items() if sid != exclude_service_id)
 
+    def reservation_signature(self) -> tuple:
+        """Stable capacity input for comparing observed snapshots."""
+        return tuple(sorted((slot, tuple(sorted(used.items()))) for slot, used in self._slot_reservations.items()))
+
     def available_bandwidth(
         self,
         graph: NetworkGraph,
@@ -645,6 +649,16 @@ class CapacityController:
                 "searchStatus": search_res.status,
                 "failureReason": search_res.failure_reason,
                 "candidateCount": len(selected_candidates),
+                "candidates": [
+                    {
+                        "linkIds": list(candidate.evaluation.link_ids),
+                        "nodeIds": list(candidate.evaluation.node_ids),
+                        "deltaRelief": used_delta_relief,
+                    }
+                    for candidate in selected_candidates
+                ],
+                "budgetExhausted": search_res.budget_exhausted,
+                "hopLimitHit": search_res.hop_limit_hit,
             }
 
         issued: list[dict[str, Any]] = []

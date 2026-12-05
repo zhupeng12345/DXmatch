@@ -215,12 +215,18 @@ class OpsAgent:
                 failure_reasons = ["NO_ACTIVE_PATH: 业务当前尚无分配路径"]
                 metrics_dict = None
 
+            rx_degraded = cur_valid and controller.rx_degraded_paths.get(sid) == cur_links
+            if rx_degraded:
+                cur_valid = False
+                failure_reasons.append("RX_ACTUAL_DEGRADED: 当前路径的接收实测未达标")
             if offline_eps:
                 impact_role = "ENDPOINT_OFFLINE"
             elif sid in added:
                 impact_role = "NEW_SERVICE_ADMISSION"
             elif cur_links is None:
                 impact_role = "PENDING_RECOVERY"
+            elif rx_degraded:
+                impact_role = "RX_ACTUAL_DEGRADED"
             elif cur_valid:
                 impact_role = "HEALTHY_NO_ACTION_NEEDED"
             else:
@@ -259,8 +265,9 @@ class OpsAgent:
 class AgentToolRuntime:
     """带硬校验与全量调用审计的工具运行时。"""
 
-    def __init__(self, controller: CapacityController) -> None:
+    def __init__(self, controller: CapacityController, *, retain_observed_paths: bool = False) -> None:
         self.controller = controller
+        self.retain_observed_paths = retain_observed_paths
         self.call_log: list[dict[str, Any]] = []
         self.decisions: dict[str, dict[str, Any]] = {}
         self.illegal_attempts: int = 0
@@ -346,7 +353,7 @@ class AgentToolRuntime:
             else:
                 # 若业务有失效旧路，确保清理其预留，避免残留无效占用
                 cur_links = self.controller.active_paths.get(sid)
-                if cur_links:
+                if cur_links and not self.retain_observed_paths:
                     ev = evaluate_path(self.controller.graph, self.controller.services[sid], cur_links)
                     if not ev.passed:
                         self.controller.ledger.release(sid)
@@ -992,18 +999,20 @@ class ResCtlAgent:
         backend: DecisionBackend,
         *,
         fallback_backend: DecisionBackend | None = None,
+        retain_observed_paths: bool = False,
     ) -> None:
         if fallback_backend is not None and not isinstance(backend, FallbackDecisionBackend):
             self.backend: DecisionBackend = FallbackDecisionBackend(backend, fallback_backend)
         else:
             self.backend = backend
+        self.retain_observed_paths = retain_observed_paths
 
     def handle_work_order(
         self,
         work_order: A2AWorkOrder,
         controller: CapacityController,
     ) -> dict[str, Any]:
-        runtime = AgentToolRuntime(controller)
+        runtime = AgentToolRuntime(controller, retain_observed_paths=self.retain_observed_paths)
         backend_stats = self.backend.run(work_order, runtime)
         return {
             "workOrder": work_order.to_dict(),

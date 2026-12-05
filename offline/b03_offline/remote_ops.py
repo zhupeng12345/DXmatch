@@ -18,6 +18,10 @@ from .qos import evaluate_path
 from .teammate_ops import TeammateOpsAgent
 
 
+OPS_REQUEST_TIMEOUT_SEC = 5
+RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
+
+
 class RemoteOpsAgent(OpsAgent):
     def __init__(self, base_url: str) -> None:
         self.url = base_url.rstrip("/") + "/diagnose"
@@ -63,19 +67,57 @@ class RemoteOpsAgent(OpsAgent):
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
         )
-        last_exc: Exception | None = None
+        deadline = time.monotonic() + OPS_REQUEST_TIMEOUT_SEC
         for attempt in range(2):
             try:
-                with self.http.open(request, timeout=15) as response:
-                    return A2AWorkOrder(**json.load(response))
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.5)
-                    continue
-                raise
-        assert last_exc is not None
-        raise last_exc
+                with self.http.open(request, timeout=max(0.001, deadline - time.monotonic())) as response:
+                    order = A2AWorkOrder(**json.load(response))
+                if order.state_version != controller.state_version:
+                    reason = "A2A_STALE_SNAPSHOT"
+                    break
+                if (
+                    order.work_order_id != work_order_id
+                    or order.time_sec != time_sec
+                    or sorted(row["serviceId"] for row in order.affected_services) != sorted(set(target_service_ids))
+                    or any(
+                        not isinstance(row["currentPathValid"], bool)
+                        or not isinstance(row["endpointOffline"], bool)
+                        or not isinstance(row["failureReasons"], list)
+                        or not all(isinstance(reason, str) for reason in row["failureReasons"])
+                        for row in order.affected_services
+                    )
+                    or order.events_summary != [
+                        {"eventIndex": event.index, "time": event.time, "eventType": event.event_type,
+                         "attrs": dict(event.attrs)}
+                        for event in events
+                    ]
+                ):
+                    raise ValueError("Unexpected A2A work order")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("A2A request budget exhausted")
+                return order
+            except urllib.error.HTTPError as error:
+                reason = f"A2A_HTTP_{error.code}"
+                transient = error.code in RETRYABLE_HTTP_STATUS
+                error.close()
+            except (OSError, http.client.HTTPException) as error:
+                timed_out = isinstance(error, TimeoutError) or (
+                    isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
+                )
+                reason = "A2A_TIMEOUT" if timed_out else "A2A_UNAVAILABLE"
+                transient = not timed_out
+            except (ValueError, KeyError, TypeError, RecursionError):
+                reason = "A2A_INVALID_RESPONSE"
+                transient = False
+            if attempt or not transient or deadline - time.monotonic() < 0.25:
+                break
+        order = super().diagnose(
+            controller, work_order_id=work_order_id, time_sec=time_sec,
+            events=events, target_service_ids=target_service_ids, newly_added_ids=newly_added_ids,
+        )
+        for row in order.affected_services:
+            row["opsFallbackReason"] = reason
+        return order
 
 
 def diagnose_snapshot(body, ops_agent=None):

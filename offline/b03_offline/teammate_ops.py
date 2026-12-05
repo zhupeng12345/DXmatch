@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import replace
 from decimal import Decimal
+from time import monotonic
 from typing import Any, Sequence
 
 from teammate.运维agent.qos_route import Network as TeammateNetwork
 
 from .agents import A2AWorkOrder, OpsAgent
-from .capacity import CapacityController
+from .capacity import CAPACITY_MODE_DIRECTIONAL, CapacityController, make_slot_key, path_directed_hops
 from .data_loader import ScriptEvent, Service
+from .qos import evaluate_path
 
 
 def _decimal(value: int | float) -> Decimal:
@@ -44,6 +47,7 @@ class TeammateOpsAgent(OpsAgent):
             newly_added_ids=newly_added_ids,
         )
         route_network = self._build_route_network(controller)
+        deadline = monotonic() + 2.0
         enriched_services = []
         for affected in work_order.affected_services:
             service_id = affected["serviceId"]
@@ -52,6 +56,7 @@ class TeammateOpsAgent(OpsAgent):
                 controller,
                 route_network,
                 controller.services[service_id],
+                deadline=deadline,
             )
             enriched_services.append(affected_with_route)
         return replace(work_order, affected_services=enriched_services)
@@ -98,6 +103,8 @@ class TeammateOpsAgent(OpsAgent):
         controller: CapacityController,
         route_network: TeammateNetwork,
         service: Service,
+        *,
+        deadline: float,
     ) -> dict[str, Any]:
         service_data = {
             "serviceId": service.service_id,
@@ -108,32 +115,60 @@ class TeammateOpsAgent(OpsAgent):
                 for key, value in service.requirement.to_dict().items()
             },
         }
-        active_path = controller.active_paths.get(service.service_id)
+        sid = service.service_id
+        active_path = controller.active_paths.get(sid)
+        current = evaluate_path(controller.graph, service, active_path, require_simple=True) if active_path else None
+        current_nodes = current.node_ids if current and len(current.node_ids) == len(active_path) + 1 else ()
+        current_slots = self._route_slots(controller, service, active_path, current_nodes) if current_nodes else {}
+        current_bottleneck = min((row["availableBps"] for row in current_slots.values()), default=None)
+        failed_paths = controller.failed_paths.get(sid, set())
+        failed_nodes = controller.failed_node_sequences.get(sid, set())
+        capacity_result = controller.find_paths(sid, register_candidates=False)
+        verified = capacity_result["candidates"]
+        verified_links = {tuple(candidate["linkIds"]) for candidate in verified}
 
-        individual_result = route_network.route(service_data, [], self.route_count + 1)
+        individual_result = route_network.route(
+            service_data, [], self.route_count + 1,
+            max_expansions=min(controller.max_expansions, 5000), deadline=deadline,
+        )
+        individual_routes = [route for route in individual_result["routes"] if route["links"]]
         alternatives = []
-        for route in individual_result["routes"]:
+        for route in individual_routes:
             link_ids = tuple(route["links"])
-            if active_path and link_ids == tuple(active_path):
+            if link_ids == active_path:
                 continue
             node_ids = tuple(route["nodes"])
             transit_types = controller.transit_node_types
-            transit_allowed = not transit_types or all(
-                controller.graph.nodes[node_id].node_type in transit_types
-                for node_id in node_ids[1:-1]
+            same_nodes = bool(current_nodes and current_nodes == node_ids)
+            tried = link_ids in failed_paths or node_ids in failed_nodes
+            policy_eligible = (
+                len(link_ids) <= controller.max_hops
+                and (not transit_types or all(
+                    controller.graph.nodes[node_id].node_type in transit_types for node_id in node_ids[1:-1]
+                ))
+                and not tried
+                and not (controller.rx_degraded_paths.get(sid) and same_nodes)
             )
             capacity_shortfalls = controller.ledger.check_path_capacity(
                 controller.graph, service, link_ids, node_ids
             )
+            slots = self._route_slots(controller, service, link_ids, node_ids)
             metrics = route["metrics"]
             alternatives.append({
                 "links": list(link_ids),
+                "nodeSequenceChanged": not same_nodes if current_nodes else None,
+                "matchesFailedPath": tried,
+                "resctlCandidate": link_ids in verified_links,
+                "sharedCurrentBottlenecks": [
+                    slots[key] for key in current_slots if key in slots and slots[key]["availableBps"] == current_bottleneck
+                ][:self.route_count],
                 "bottleneckBps": float(metrics["bottleneckBps"]),
                 "delayMs": round(float(metrics["delayMs"]), 4),
                 "jitterMs": round(float(metrics["jitterMs"]), 4),
                 "packetLossRate": float(f"{metrics['packetLossRate']:.4g}"),
-                "pathPolicyEligible": transit_allowed,
-                "capacityFeasible": transit_allowed and not capacity_shortfalls,
+                "ber": float(metrics["ber"]),
+                "pathPolicyEligible": policy_eligible,
+                "capacityFeasible": policy_eligible and not capacity_shortfalls,
                 "capacityShortfalls": [
                     {key: shortfall[key] for key in ("linkId", "direction", "availableBps", "requiredBps")}
                     for shortfall in capacity_shortfalls
@@ -142,18 +177,84 @@ class TeammateOpsAgent(OpsAgent):
             if len(alternatives) >= self.route_count:
                 break
 
-        capacity_result = controller.find_paths(service.service_id, register_candidates=False)
         reason = capacity_result["failureReason"]
+        failure_code = reason.split(":", 1)[0] if reason else None
+        current_shortfalls = [
+            row for row in current_slots.values() if row["availableBps"] < row["requiredBps"]
+        ]
+        limit = individual_result.get("limitReason")
+        individual_status = "FOUND" if individual_routes else "SEARCH_LIMITED" if limit else "NO_PATH"
         return {
             "engine": "teammate.qos_route",
+            "snapshotVersion": controller.state_version,
+            "currentPathNodes": list(current_nodes),
+            "failedPaths": [list(path) for path in sorted(failed_paths)[:self.route_count]],
+            "failedNodeSequences": [list(nodes) for nodes in sorted(failed_nodes)[:self.route_count]],
+            "currentPathBlockers": {
+                "qos": [violation.to_dict() for violation in current.qos_violations] if current else [],
+                "structure": [error.to_dict() for error in current.structural_errors] if current else [],
+                "capacity": current_shortfalls,
+            },
             "individualQosSearch": {
-                "status": "FOUND" if individual_result["routes"] else "NO_PATH",
-                "routeCount": len(individual_result["routes"]),
+                "status": individual_status,
+                "routeCount": len(individual_routes),
+                **({"limitReason": limit} if limit else {}),
             },
             "alternatives": alternatives,
             "capacitySearch": {
                 "status": capacity_result["searchStatus"],
-                "failureCode": reason.split(":", 1)[0] if reason else None,
+                "failureCode": failure_code,
                 "candidateCount": capacity_result["candidateCount"],
+                "candidates": verified,
+                "budgetExhausted": capacity_result["budgetExhausted"],
+                "hopLimitHit": capacity_result["hopLimitHit"],
+                "bandwidthCut": self._bandwidth_cut(controller, service) if failure_code == "BANDWIDTH_UNSATISFIED" else [],
             },
         }
+
+    @staticmethod
+    def _slot_evidence(controller: CapacityController, service: Service, lid: str, src: str, dst: str) -> dict[str, Any]:
+        link = controller.graph.links[lid]
+        return {
+            "linkId": lid,
+            "direction": f"{src}->{dst}" if controller.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+            "linkType": link.link_type,
+            "bandwidthBps": link.params.bandwidth_bps,
+            "availableBps": controller.ledger.available_bandwidth(
+                controller.graph, lid, src, dst, exclude_service_id=service.service_id,
+            ),
+            "requiredBps": service.requirement.bandwidth_bps,
+        }
+
+    def _route_slots(self, controller, service, links, nodes):
+        return {
+            make_slot_key(lid, src, dst, controller.capacity_mode):
+                self._slot_evidence(controller, service, lid, src, dst)
+            for lid, src, dst in path_directed_hops(links, nodes)
+        }
+
+    def _bandwidth_cut(self, controller: CapacityController, service: Service) -> list[dict[str, Any]]:
+        """Sample the blocked directed exits from the bandwidth-reachable region."""
+        graph = controller.graph
+        destination = service.dst_node_id
+        reachable = {service.src_node_id}
+        pending = deque(reachable)
+        blocked = []
+        while pending:
+            src = pending.popleft()
+            if src == destination:
+                return []
+            for lid, dst in graph.neighbors(src, only_up_links=True, only_online_nodes=True):
+                if dst in reachable:
+                    continue
+                if dst != destination and controller.transit_node_types and (
+                    graph.nodes[dst].node_type not in controller.transit_node_types
+                ):
+                    continue
+                row = self._slot_evidence(controller, service, lid, src, dst)
+                if row["availableBps"] < row["requiredBps"]:
+                    blocked.append((dst, row))
+                    continue
+                reachable.add(dst)
+                pending.append(dst)
+        return [row for dst, row in blocked if dst not in reachable][:self.route_count + 1]
