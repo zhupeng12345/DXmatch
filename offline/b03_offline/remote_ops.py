@@ -1,11 +1,13 @@
 """A2A transport for the separately deployed operations agent."""
 
 from dataclasses import asdict
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import time
 from typing import Sequence
-from urllib.error import URLError
+import urllib.error
 import urllib.request
 
 from .agents import A2AWorkOrder, OpsAgent
@@ -23,6 +25,11 @@ SEARCH_CONFIG_FIELDS = (
     "transit_node_types",
     "exclude_current_path",
 )
+SEARCH_OPTION_FIELDS = SEARCH_CONFIG_FIELDS + (
+    "allow_shared_bottleneck_relief", "load_aware_ranking", "preserve_endpoint_attachments",
+)
+OPS_REQUEST_TIMEOUT_SEC = 5
+RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 
 
 class RemoteOpsAgent(OpsAgent):
@@ -44,6 +51,15 @@ class RemoteOpsAgent(OpsAgent):
             "capacity_mode": controller.capacity_mode,
             "priority_policy": controller.priority_policy,
             "bandwidth_headroom": controller.ledger.bandwidth_headroom,
+            "search_options": {field: getattr(controller, field) for field in SEARCH_OPTION_FIELDS},
+            "failed_paths": {sid: sorted(controller.failed_paths.get(sid, ())) for sid in target_service_ids},
+            "failed_node_sequences": {
+                sid: sorted(controller.failed_node_sequences.get(sid, ())) for sid in target_service_ids
+            },
+            "rx_degraded_paths": {
+                sid: controller.rx_degraded_paths[sid] for sid in target_service_ids
+                if sid in controller.rx_degraded_paths
+            },
             "state_version": controller.state_version,
             "work_order_id": work_order_id,
             "time_sec": time_sec,
@@ -55,30 +71,67 @@ class RemoteOpsAgent(OpsAgent):
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
         )
-        try:
-            with self.http.open(request, timeout=5) as response:
-                return A2AWorkOrder(**json.load(response))
-        except URLError as error:
-            if not isinstance(error.reason, TimeoutError):
-                raise
-        except TimeoutError:
-            pass
-
+        deadline = time.monotonic() + OPS_REQUEST_TIMEOUT_SEC
+        for attempt in range(2):
+            try:
+                with self.http.open(request, timeout=max(0.001, deadline - time.monotonic())) as response:
+                    order = A2AWorkOrder(**json.load(response))
+                if order.state_version != controller.state_version:
+                    reason = "A2A_STALE_SNAPSHOT"
+                    break
+                if (
+                    order.work_order_id != work_order_id
+                    or order.time_sec != time_sec
+                    or sorted(row["serviceId"] for row in order.affected_services) != sorted(set(target_service_ids))
+                    or any(
+                        not isinstance(row["currentPathValid"], bool)
+                        or not isinstance(row["endpointOffline"], bool)
+                        or not isinstance(row["failureReasons"], list)
+                        or not all(isinstance(reason, str) for reason in row["failureReasons"])
+                        for row in order.affected_services
+                    )
+                    or order.events_summary != [
+                        {"eventIndex": event.index, "time": event.time, "eventType": event.event_type,
+                         "attrs": dict(event.attrs)}
+                        for event in events
+                    ]
+                ):
+                    raise ValueError("Unexpected A2A work order")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("A2A request budget exhausted")
+                return order
+            except urllib.error.HTTPError as error:
+                reason = f"A2A_HTTP_{error.code}"
+                transient = error.code in RETRYABLE_HTTP_STATUS
+                error.close()
+            except (OSError, http.client.HTTPException) as error:
+                timed_out = isinstance(error, TimeoutError) or (
+                    isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
+                )
+                reason = "A2A_TIMEOUT" if timed_out else "A2A_UNAVAILABLE"
+                transient = not timed_out
+            except (ValueError, KeyError, TypeError, RecursionError):
+                reason = "A2A_INVALID_RESPONSE"
+                transient = False
+            if attempt or not transient or deadline - time.monotonic() < 0.25:
+                break
         order = super().diagnose(
             controller, work_order_id=work_order_id, time_sec=time_sec,
             events=events, target_service_ids=target_service_ids, newly_added_ids=newly_added_ids,
         )
-        for service in order.affected_services:
-            service["teammateRouteAssessment"] = {
-                "engine": "teammate.qos_route",
-                "individualQosSearch": {
-                    "status": "SEARCH_LIMITED", "limitReason": "A2A_TIMEOUT", "routeCount": 0,
-                },
-                "alternatives": [],
-                "capacitySearch": {
-                    "status": "SEARCH_LIMITED", "limitReason": "A2A_TIMEOUT", "candidateCount": 0,
-                },
-            }
+        for row in order.affected_services:
+            row["opsFallbackReason"] = reason
+            if reason == "A2A_TIMEOUT":
+                row["teammateRouteAssessment"] = {
+                    "engine": "teammate.qos_route",
+                    "individualQosSearch": {
+                        "status": "SEARCH_LIMITED", "limitReason": reason, "routeCount": 0,
+                    },
+                    "alternatives": [],
+                    "capacitySearch": {
+                        "status": "SEARCH_LIMITED", "limitReason": reason, "candidateCount": 0,
+                    },
+                }
         return order
 
 
@@ -89,12 +142,23 @@ def diagnose_snapshot(body, ops_agent=None):
         item["service_id"]: Service(**(item | {"requirement": QoSRequirement(**item["requirement"])}))
         for item in body["services"]
     }
+    search_options = {field: body[field] for field in SEARCH_CONFIG_FIELDS if field in body}
+    search_options |= body.get("search_options", {})
     ctrl = CapacityController(
         NetworkGraph(body["scenario"], {}, nodes, links), services,
         capacity_mode=body["capacity_mode"], priority_policy=body["priority_policy"],
         bandwidth_headroom=body["bandwidth_headroom"],
-        **{field: body[field] for field in SEARCH_CONFIG_FIELDS if field in body},
+        **search_options,
     )
+    ctrl.failed_paths = {
+        sid: {tuple(path) for path in paths} for sid, paths in body.get("failed_paths", {}).items()
+    }
+    ctrl.failed_node_sequences = {
+        sid: {tuple(path) for path in paths} for sid, paths in body.get("failed_node_sequences", {}).items()
+    }
+    ctrl.rx_degraded_paths = {
+        sid: tuple(path) for sid, path in body.get("rx_degraded_paths", {}).items()
+    }
     ctrl.state_version = body["state_version"]
     for sid, path in body["paths"].items():
         if path:
@@ -126,7 +190,9 @@ class OpsRequestHandler(BaseHTTPRequestHandler):
                     "priority_policy", "bandwidth_headroom", "state_version", "work_order_id",
                     "time_sec", "events", "targets", "new",
                 ],
-                "optionalSnapshotFields": list(SEARCH_CONFIG_FIELDS),
+                "optionalSnapshotFields": [
+                    *SEARCH_CONFIG_FIELDS, "search_options", "failed_paths", "failed_node_sequences", "rx_degraded_paths",
+                ],
                 "response": "A2AWorkOrder",
                 "extensionField": "affected_services[].teammateRouteAssessment",
             })

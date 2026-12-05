@@ -33,14 +33,14 @@ The Compose service name is `ops-agent` and its internal port is `8080`. The Res
 | `events` | Recent relevant events in `ScriptEvent` form |
 | `targets`, `new` | Target service IDs and newly added service IDs |
 
-`GET /contract` lists the optional search settings in `optionalSnapshotFields`. The client sends the current controller settings so the remote assessment uses the same search limits and path policy.
+`GET /contract` lists the optional snapshot fields in `optionalSnapshotFields`. The client sends the current controller settings in `search_options` and includes the five top-level settings for older Ops servers. When both forms are supplied, `search_options` takes precedence. It also carries the load-ranking, endpoint-attachment and shared-bottleneck policies. `failed_paths`, `failed_node_sequences` and `rx_degraded_paths` carry the controller's path history.
 
 | Optional field | Default when omitted |
 | --- | --- |
 | `max_candidates` | 3 |
 | `max_expansions` | 5000 |
 | `max_hops` | 16 |
-| `transit_node_types` | `["ground"]`. An empty list allows any transit node type. |
+| `transit_node_types` | `["ground", "air"]`. An empty list allows any transit node type. |
 | `exclude_current_path` | `false` |
 
 The response keeps the existing `A2AWorkOrder` top-level snake-case fields. Each `affected_services` item keeps the existing ResCtl fields and adds this object.
@@ -82,11 +82,11 @@ Before replacing an existing image, tag it with a dated rollback tag. Check `/he
 
 ## Evidence
 
-For a live comparison, keep the same script, scenario, ResCtl image, model digest, trigger setting, and simulator images. Compare event coverage, A2A work-order counts, affected services, QoS route candidates, capacity-feasible candidates, accepted submissions, effective paths, illegal mutation count, and per-service RX metrics. Record both image IDs and the work-order contract version in the project memory. The 2026-12-01 integration results, including the first context-overflow run and the final compact-payload run, are recorded in `B03_PROJECT_MEMORY.md`.
+For a live comparison, keep the same script, scenario, ResCtl image, model digest, trigger setting, and simulator images. Compare event coverage, A2A work-order counts, affected services, QoS route candidates, capacity-feasible candidates, accepted submissions, effective paths, illegal mutation count, and per-service RX metrics. The [Ops regression report](../teammate-kit/ops/badcase-results.md) records the same-scenario runs.
 
 ## Search budgets and local benchmark
 
-The individual QoS search expands up to 5,000 states per service. Individual and capacity searches share a 2-second monotonic deadline across all services in a work order. Both searches check the deadline during their topology prechecks and main search loops. The 2-second setting is a cooperative search deadline. Request parsing, snapshot reconstruction, and response delivery also contribute to the A2A round trip.
+The individual QoS search uses the smaller of the controller's expansion budget and the Ops limit, which defaults to 5,000 states per service. The individual search and the controller's capacity search share a 2-second monotonic deadline across all services in a work order. Both searches check the deadline during their topology prechecks and main search loops. Request parsing, snapshot reconstruction, and response delivery also contribute to the A2A round trip.
 
 An interrupted search with no candidate reports `SEARCH_LIMITED`. If the search already found a verified candidate, it keeps `FOUND` and reports that the budget was exhausted. The `limitReason` is `MAX_EXPANSIONS` for an individual search expansion limit or `DEADLINE` for a work-order deadline. An exhaustive search can still report `NO_PATH`. If the client encounters its 5-second HTTP timeout, it returns the basic local diagnosis with `A2A_TIMEOUT` and empty route evidence. ResCtl can still use that work order and its own path search.
 

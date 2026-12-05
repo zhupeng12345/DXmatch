@@ -32,3 +32,24 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+B03-20261202-online-upload/
+
+# Team-local handoffs and generated evaluation artifacts
+/Antigravity交接与阅读清单.md
+/Antigravity项目理解与起步任务交接.md
+/B03离线执行方案.md
+/B03通信网络资源管控赛题——业务流程与数据集勘察报告.md
+/offline/docs/*.md
+/offline/docs/figures/
+/offline/web/DESIGN.md
+/offline/reports/*
+!/offline/reports/p0_sce05_20261204/
+/offline/reports/p0_sce05_20261204/*
+!/offline/reports/p0_sce05_20261204/README.md
+/B03赛题通知*.md
+/官方评测/
+*.docx
+/offline/deploy/online_submission_template/
+/offline/deploy/volumes/
+/offline/teammate/
+/offline/teammate-kit/ops/assets/

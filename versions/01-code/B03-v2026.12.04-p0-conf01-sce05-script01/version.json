@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "version": "B03-v2026.12.04-p0-conf01-sce05-script01",
+  "gitTag": "b03-v2026.12.04-p0-conf01-sce05-script01",
+  "git": {
+    "mainMergeCommit": "73a4d2616585e8bd83b6abcbc9e8a1f03a624889",
+    "implementationCommit": "c7383c9",
+    "testedBranchHead": "471db40"
+  },
+  "scenario": {
+    "suite": "sce20261031-conf01",
+    "scene": "sce05",
+    "script": "script-01",
+    "instanceId": "20261204-114928",
+    "durationSeconds": 1800.606
+  },
+  "model": {
+    "name": "Qwen2.5-0.5B-B03-SFT-v2-Q4_K_M",
+    "alias": "qwen2.5-0.5b-b03-sft-v2",
+    "file": "qwen2.5-0.5b-b03-sft-v2-q4_k_m.gguf",
+    "quantization": "Q4_K_M",
+    "sizeMegabytes": 380,
+    "sha256": "b44b546ddcba039b36293e813c738e7c25812fc1241e844f6b538828ef25c9cc"
+  },
+  "evaluation": {
+    "environment": "local-isolated-11010",
+    "taskId": "789b77b2-aa4f-4c53-a35c-18deb95120a2",
+    "configVersion": "20261103",
+    "objectiveReferenceScore": 76.77374426198576,
+    "resultClass": "reference",
+    "publishable": false
+  },
+  "validation": {
+    "unitTestsPassed": 81,
+    "unitTestsTotal": 81,
+    "scoredEventsObserved": 10,
+    "scoredEventsTotal": 10,
+    "senseScore": 5.0,
+    "trackedServicesWithConfirmedReroute": 8,
+    "trackedServicesTotal": 8,
+    "promptTokensMean": 1546.52,
+    "promptTokensMax": 2320,
+    "ruleFallbacks": 0,
+    "illegalMutations": 0
+  },
+  "knownIssues": [
+    "Only 1 of 10 scored events formed a formally associated path submission.",
+    "Connectivity evaluation reported 173 seconds without topology snapshots.",
+    "Issue details contained one rejection and three submit-time mismatch warnings.",
+    "First confirmed reroutes for tracked services occurred 201 to 365 seconds after T0.",
+    "The controller logged 272 API retries and 45 rate-limit hits. Causality with the topology snapshot gap is unconfirmed.",
+    "No online image or submission archive was built from this version."
+  ],
+  "evidenceDirectory": "offline/reports/p0_sce05_20261204"
+}

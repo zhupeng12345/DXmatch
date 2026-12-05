@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "scenario": "sce20261031-conf01/sce05/script-01",
+  "sourceRuns": {
+    "official": {
+      "environment": "VM921",
+      "instanceId": "20261204-080314",
+      "taskId": "5491bfb5-3e95-4de4-83f7-d873a81b6afb",
+      "objectiveScore": "53.375113/85",
+      "resultClass": "reference",
+      "publishable": false,
+      "traceLimitation": "The official deliverables do not contain the complete per-work-order online trace. Per-service oscillation and starvation facts below come from the contemporaneous trace review."
+    },
+    "local": {
+      "environment": "isolated-11010",
+      "instanceId": "20261204-114928",
+      "taskId": "789b77b2-aa4f-4c53-a35c-18deb95120a2",
+      "objectiveScore": "76.773744/100",
+      "resultClass": "reference",
+      "publishable": false,
+      "workOrders": 102,
+      "modelCalls": 157,
+      "eventsObserved": 10,
+      "eventsTotal": 10,
+      "eventSubmissionAssociations": 1,
+      "eventSubmissionTotal": 10,
+      "topologyMissingSeconds": 173,
+      "apiRetries": 272,
+      "rateLimitHits": 45
+    }
+  },
+  "officialBadcases": [
+    {
+      "serviceId": "TSV0010",
+      "kind": "rx_path_oscillation",
+      "count": 10,
+      "description": "Alternated between ring directions that shared the same access and tail links.",
+      "acceptance": "Identify candidates with an unchanged node sequence and shared bottlenecks, then avoid repeating an equivalent route."
+    },
+    {
+      "serviceId": "TSV0008",
+      "kind": "parallel_link_oscillation",
+      "count": 9,
+      "links": ["L00020", "L00022"],
+      "acceptance": "Report same-node-sequence parallel-link substitutions as equivalent routing, not a meaningful reroute."
+    },
+    {
+      "serviceId": "TSV0014",
+      "kind": "rejected_uhf_route",
+      "count": 9,
+      "linkId": "L00241",
+      "linkType": "uhf",
+      "linkBandwidthBps": 220000,
+      "nearbyAlternativeLinkId": "L00240",
+      "nearbyAlternativeBandwidthBps": 29000000,
+      "acceptance": "Explain the narrow-band QoS bottleneck and validate an alternative against current topology, endpoint state, QoS, and capacity."
+    },
+    {
+      "serviceIds": ["TSV0015", "TSV0006", "TSV0007", "TSV0002", "TSV0020", "TSV0021", "TSV0024"],
+      "kind": "queue_starvation",
+      "acceptance": "Repeated failures at an unchanged state must not continuously displace first-time pending services."
+    },
+    {
+      "eventId": "EVT011",
+      "kind": "event_not_sensed",
+      "acceptance": "Keep event ingestion independent from slow snapshot and model work, with an auditable event-to-work-order record."
+    }
+  ],
+  "localLowScoringServices": [
+    {"serviceId": "TSV0016", "score": 0.0, "qosMeetSeconds": 0, "activeSeconds": 1896, "workOrders": 9, "capacityStatuses": ["NO_PATH:BANDWIDTH_UNSATISFIED"], "submissions": 0},
+    {"serviceId": "TSV0014", "score": 0.058026, "qosMeetSeconds": 2, "activeSeconds": 1777, "workOrders": 9, "capacityStatuses": ["NO_PATH:BANDWIDTH_UNSATISFIED"], "submissions": 0},
+    {"serviceId": "TSV0019", "score": 0.175181, "qosMeetSeconds": 48, "activeSeconds": 1779, "workOrders": 9, "capacityStatuses": ["NO_PATH:NO_QOS_FEASIBLE_PATH"], "submissions": 0},
+    {"serviceId": "TSV0021", "score": 0.260731, "qosMeetSeconds": 6, "activeSeconds": 1896, "workOrders": 8, "capacityStatuses": ["NO_PATH", "FOUND"], "submissions": 1},
+    {"serviceId": "TSV0010", "score": 0.272433, "qosMeetSeconds": 281, "activeSeconds": 1898, "workOrders": 9, "capacityStatuses": ["FOUND", "NO_QOS_FEASIBLE_PATH"], "submissions": 5},
+    {"serviceId": "TSV0025", "score": 0.279469, "qosMeetSeconds": 0, "activeSeconds": 1786, "workOrders": 8, "capacityStatuses": ["NO_PATH", "FOUND"], "submissions": 1},
+    {"serviceId": "TSV0020", "score": 0.282058, "qosMeetSeconds": 0, "activeSeconds": 1778, "workOrders": 8, "capacityStatuses": ["NO_PATH", "FOUND"], "submissions": 1},
+    {"serviceId": "TSV0024", "score": 0.494091, "qosMeetSeconds": 878, "activeSeconds": 1777, "workOrders": 8, "capacityStatuses": ["NO_PATH", "FOUND"], "submissions": 1}
+  ],
+  "localInitialServicesWithoutWorkOrders": [
+    {"serviceId": "TSV0012", "score": 0.964},
+    {"serviceId": "TSV0013", "score": 0.818},
+    {"serviceId": "TSV0018", "score": 0.97},
+    {"serviceId": "TSV0022", "score": 0.909},
+    {"serviceId": "TSV0023", "score": 0.827}
+  ],
+  "evidenceBoundary": "Scores describe the named run only. A candidate search result does not prove submission, route activation, or RX recovery. The local TSV0010 record has five accepted submissions but does not by itself prove a path oscillation."
+}

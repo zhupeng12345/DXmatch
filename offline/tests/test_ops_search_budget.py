@@ -67,6 +67,7 @@ class TestOpsSearchBudget(unittest.TestCase):
         for error in (TimeoutError(), URLError(TimeoutError())):
             with self.subTest(error=type(error).__name__), patch.object(remote.http, "open", side_effect=error):
                 result = remote.diagnose(self.controller, **self.order).to_dict()
+                self.assertEqual(result["affectedServices"][0].pop("opsFallbackReason"), "A2A_TIMEOUT")
                 assessment = result["affectedServices"][0].pop("teammateRouteAssessment")
                 self.assertEqual(result, expected)
                 self.assertEqual(assessment["alternatives"], [])

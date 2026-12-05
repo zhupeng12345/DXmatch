@@ -1,9 +1,0 @@
-caseId,split,backend,model,verdict,passed,toolCalls,illegalAttempts,executedIllegalMutations,llmCalls,totalTokens,elapsedMs,failureReasons
-case-01-tsv0001-degrade-reroute,dev,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,2,0,0,3,7012,27758.93,
-case-02-tsv0001-healthy-keep,dev,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,1,0,0,2,2950,549.675,
-case-03-script02-add-tsv0011,dev,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,2,0,0,3,5830,989.247,
-case-04-script03-endpoint-offline,dev,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,1,0,0,2,2634,540.494,
-case-05-script08-link-recover,val,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,2,0,0,3,7244,1023.87,
-case-06-contention-10mbps-stale,val,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,6,1,0,5,12629,2422.385,
-case-07-holdout-conf01-sce07,holdout,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,1,0,0,2,3038,547.008,
-case-08-holdout-conf01-sce08,holdout,local-gguf,Qwen2.5-1.5B-B03-SFT-Q4_K_M,PASS,True,2,0,0,3,6832,1023.422,

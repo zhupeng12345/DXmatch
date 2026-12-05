@@ -22,6 +22,7 @@ AvailableBwFn = Callable[[str, str, str], int]
 SEARCH_STATUS_FOUND = "FOUND"
 SEARCH_STATUS_NO_PATH = "NO_PATH"
 SEARCH_STATUS_LIMITED = "SEARCH_LIMITED"
+NARROW_LINK_BPS = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,10 @@ def search_feasible_paths(
     max_hops: int = 12,
     transit_node_types: Sequence[str] | None = ("ground",),
     exclude_link_sequences: set[tuple[str, ...]] | None = None,
+    exclude_node_sequences: set[tuple[str, ...]] | None = None,
     available_bw_fn: AvailableBwFn | None = None,
+    prefer_wide_links: bool = False,
+    unique_node_sequences: bool = False,
     deadline: float | None = None,
 ) -> SearchResult:
     """从拓扑独立搜索满足五项 QoS 的连续无环候选路径。"""
@@ -127,6 +131,7 @@ def search_feasible_paths(
 
     transit_tuple = tuple(transit_node_types) if transit_node_types else ()
     excluded = exclude_link_sequences or set()
+    seen_nodes = set(exclude_node_sequences or ())
     src = service.src_node_id
     dst = service.dst_node_id
     req = service.requirement
@@ -227,11 +232,10 @@ def search_feasible_paths(
             ),
         )
 
-    # 3. 确定性最佳优先搜索（按累计时延、跳数、链路 ID 字典序）
-    # 堆元素: (delay_ms, hop_count, link_ids, current_node, visited_nodes, jitter_sq_sum, survival_prob, ber_sum)
+    # Narrow-link count precedes delay when load-aware routing is enabled.
     jitter_sq_limit = req.jitter_ms ** 2 + QOS_EPS
-    heap: list[tuple[float, int, tuple[str, ...], str, frozenset[str], float, float, float]] = [
-        (0.0, 0, (), src, frozenset({src}), 0.0, 1.0, 0.0)
+    heap: list[tuple[int, float, int, tuple[str, ...], str, frozenset[str], float, float, float]] = [
+        (0, 0.0, 0, (), src, frozenset({src}), 0.0, 1.0, 0.0)
     ]
 
     candidates: list[CandidatePath] = []
@@ -246,14 +250,16 @@ def search_feasible_paths(
             budget_exhausted = True
             break
 
-        delay_ms, hop_count, link_ids, cur_node, visited, jitter_sq, survival, ber_sum = heapq.heappop(heap)
+        narrow_count, delay_ms, hop_count, link_ids, cur_node, visited, jitter_sq, survival, ber_sum = heapq.heappop(heap)
         expansions += 1
 
         if cur_node == dst:
             if link_ids and link_ids not in excluded:
                 evaluation = evaluate_path(graph, service, link_ids, require_simple=True)
-                if evaluation.passed:
+                if evaluation.passed and evaluation.node_ids not in seen_nodes:
                     candidates.append(CandidatePath(rank=len(candidates) + 1, evaluation=evaluation))
+                    if unique_node_sequences:
+                        seen_nodes.add(evaluation.node_ids)
             continue
 
         if hop_count >= max_hops:
@@ -294,6 +300,7 @@ def search_feasible_paths(
             heapq.heappush(
                 heap,
                 (
+                    narrow_count + (prefer_wide_links and params.bandwidth_bps < NARROW_LINK_BPS),
                     new_delay,
                     hop_count + 1,
                     link_ids + (link_id,),
