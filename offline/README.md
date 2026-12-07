@@ -55,7 +55,7 @@ python3 -m b03_offline serve --host 127.0.0.1 --port 8765
 
 ## 当前团队自测任务
 
-当前待办和团队分工见仓库根目录 [`TASKS.md`](../TASKS.md)。本地 P0 运行摘要见 [`sce05 运行记录`](reports/p0_sce05_20261204/README.md)。
+三位队友的最新分工、GitHub SSH 协作方式、验收标准和评测归档规则见 [`B03 三位队友协作交接`](docs/B03_THREE_TEAMMATE_HANDOFF_20261208.md)。本地 P0 运行摘要见 [`sce05 运行记录`](reports/p0_sce05_20261204/README.md)。
 
 没有官方仿真包的队友可按 [`Ops 队友本地优化工具包`](teammate-kit/ops/README.md)下载模型，直接运行纯本地 badcase 测试和 32 道模型工具调用回归。
 
