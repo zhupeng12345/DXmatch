@@ -17,18 +17,19 @@ from __future__ import annotations
 import datetime
 import http.client
 import json
+import math
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .agents import (
     DecisionBackend,
@@ -46,7 +47,8 @@ from .capacity import (
 )
 from .data_loader import Link, LinkParams, Node, Position, QoSRequirement, ScriptEvent, Service
 from .graph import NetworkGraph
-from .ops_audit import BlockedDiagnosis, OpsAudit, diagnosis_key, snapshot_key
+from .ops_audit import EVENT_WINDOW_US, BlockedDiagnosis, OpsAudit, diagnosis_key, snapshot_key
+from .path_search import SEARCH_STATUS_NO_PATH
 from .qos import evaluate_path
 
 
@@ -58,6 +60,20 @@ STATUS_POLL_MIN_SEC = 0.5
 EVENT_POLL_INTERVAL_SEC = 1.0
 EVENT_PAGE_SIZE = 100
 FAILED_PATH_TTL_SEC = 300.0
+RX_WINDOW_US = 1_000_000
+RX_REVIEW_MIN_TIMEOUT_SEC = 60.0
+RX_PATH_REVIEW_TTL_SEC = 120.0
+RX_PATH_REVIEW_LIMIT = 4
+
+
+def _elapsed_ms(start_ns: int, end_ns: int) -> float:
+    return round((end_ns - start_ns) / 1_000_000, 3)
+
+
+def _server_elapsed_ms(start_us: Any, end_us: Any) -> float | None:
+    if type(start_us) is int and type(end_us) is int and 0 < start_us <= end_us:
+        return (end_us - start_us) / 1_000
+    return None
 
 
 class SimulatorAPIError(RuntimeError):
@@ -77,6 +93,22 @@ class SimulatorAPIError(RuntimeError):
         self.http_status = http_status
         self.endpoint = endpoint
         self.data = data
+
+
+class _SnapshotSuperseded(RuntimeError):
+    def __init__(self, event_ids: list[str | None], *, full_refresh: bool = False) -> None:
+        super().__init__("New events arrived while reading the snapshot")
+        self.event_ids = event_ids
+        self.full_refresh = full_refresh
+
+
+@dataclass
+class _RxFollowup:
+    submission: dict[str, Any]
+    next_at: float
+    expires_at: float
+    last_sample_ts_us: int = 0
+    consecutive_bad: int = 0
 
 
 def _make_request_id(agent_id: str, seq: int) -> str:
@@ -320,12 +352,20 @@ class OfficialSimulatorClient:
         return list(data.get("services") or [])
 
     def get_service_detail(self, service_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
-        return self._request("GET", f"/services/{service_id}", agent_id=agent_id)["data"]
+        payload = self._request("GET", f"/services/{service_id}", agent_id=agent_id)
+        detail = payload["data"]
+        if isinstance(detail, dict) and detail.get("tsUs") is None and payload.get("tsUs") is not None:
+            return {**detail, "tsUs": payload["tsUs"]}
+        return detail
 
     def get_service_path(self, service_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
-        return self._request(
+        payload = self._request(
             "GET", f"/services/{service_id}/path", agent_id=agent_id, retry_codes=(PATH_ADJUSTING_CODE,)
-        )["data"]
+        )
+        path = payload["data"]
+        if isinstance(path, dict) and path.get("tsUs") is None and payload.get("tsUs") is not None:
+            return {**path, "tsUs": payload["tsUs"]}
+        return path
 
     def set_service_path(
         self,
@@ -361,12 +401,17 @@ class OfficialSimulatorClient:
         limit: int = 100,
         agent_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
+        payload = self._request(
             "GET",
             "/events",
             params={"sinceTsUs": since_ts_us, "limit": limit},
             agent_id=agent_id,
-        )["data"]
+        )
+        data = payload["data"]
+        server_ts = payload.get("tsUs")
+        if isinstance(data, dict) and type(server_ts) is int and server_ts > 0:
+            return {**data, "pollServerTsUs": server_ts}
+        return data
 
     def start_simulation(
         self,
@@ -572,6 +617,7 @@ class OnlineClosedLoopRunner:
         self.controller: CapacityController | None = None
         self.service_status: dict[str, str] = {}
         self.service_actuals: dict[str, dict[str, Any]] = {}
+        self._service_detail_ts: dict[str, int] = {}
         self.last_seen_service_ids: set[str] = set()
         self.t0_ts_us = self.config.t0_ts_us
         self.since_ts_us = max(0, (self.t0_ts_us or 0) - 1)
@@ -587,10 +633,11 @@ class OnlineClosedLoopRunner:
         self._last_defer_at: dict[str, float] = {}
         self._last_rejection_at: dict[str, float] = {}
         self._failed_path_updated_at: dict[str, float] = {}
+        self._failed_path_context: dict[str, str] = {}
         self._rx_failed_paths: dict[str, set[tuple[str, ...]]] = {}
         self._rx_failed_node_seqs: dict[str, set[tuple[str, ...]]] = {}
         self._last_observed_paths: dict[str, tuple[str, ...]] = {}
-        self._bgv_detail_cache: dict[str, dict[str, Any]] = {}
+        self._service_detail_cache: dict[str, dict[str, Any]] = {}
         self._snapshot_stats: dict[str, Any] = {}
         self._pending_services: set[str] = set()
         self._pending_rx_only: set[str] = set()
@@ -599,15 +646,18 @@ class OnlineClosedLoopRunner:
         self._pending_path: dict[str, Any] | None = None
         self._buffered_events: list[dict[str, Any]] = []
         self._snapshot_required = False
+        self._snapshot_requires_full_refresh = False
         self._event_queue: SimpleQueue[dict[str, Any] | SimulatorAPIError] = SimpleQueue()
         self._event_thread: Thread | None = None
         self._event_stop = Event()
         self._first_event_poll = Event()
         self._initial_events_ready = Event()
         self._ops_audit = OpsAudit()
-        self._rx_followup: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._rx_followup: dict[str, _RxFollowup] = {}
+        self._rx_recheck_context: dict[str, str] = {}
+        self._rx_path_review_history: dict[str, dict[tuple[str, ...], tuple[float, dict[str, Any]]]] = {}
 
-    def _background_paths_to_refresh(
+    def _affected_paths_to_refresh(
         self, graph: NetworkGraph, events: Sequence[dict[str, Any]],
     ) -> set[str] | None:
         """Use cached routes for unaffected services after a degradation-only change.
@@ -621,28 +671,29 @@ class OnlineClosedLoopRunner:
         if graph.links.keys() != previous.links.keys() or graph.nodes.keys() != previous.nodes.keys():
             return None
 
-        changed_nodes = set()
-        changed_links = set()
+        changed_nodes: set[str] = set()
+        changed_links: set[str] = set()
         for event in events:
             kind, payload = str(event.get("type") or ""), event.get("payload") or {}
-            if kind.startswith("link_"):
+            if kind in {"link_state_changed", "link_param_change", "link_param_changed"}:
                 if (payload.get("linkId") not in graph.links
                         or str(payload.get("event") or "").lower() in {"up", "link_up", "recover"}):
                     return None
                 changed_links.add(payload["linkId"])
-            elif kind.startswith("node_"):
-                if payload.get("nodeId") not in graph.nodes or payload.get("state") == "online":
+            elif kind == "node_state_changed":
+                if payload.get("nodeId") not in graph.nodes or str(payload.get("state") or "").lower() == "online":
                     return None
                 changed_nodes.add(payload["nodeId"])
+            elif kind != "service_state_changed" or not payload.get("serviceId"):
+                return None
 
         for nid, node in graph.nodes.items():
             old_node = previous.nodes[nid]
             if node.node_type != old_node.node_type:
                 return None
             if node.status != old_node.status:
-                if node.status == "online":
+                if node.status == "online" or nid not in changed_nodes:
                     return None
-                changed_nodes.add(nid)
 
         for lid, link in graph.links.items():
             old_link = previous.links[lid]
@@ -652,6 +703,8 @@ class OnlineClosedLoopRunner:
                 return None
             if link.status == old_link.status and link.params == old_link.params:
                 continue
+            if lid not in changed_links:
+                return None
             old, new = old_link.params, link.params
             if link.status == "up" and (
                 old_link.status != "up" or new.bandwidth_bps > old.bandwidth_bps
@@ -659,26 +712,60 @@ class OnlineClosedLoopRunner:
                 or new.ber < old.ber or new.packet_loss_rate < old.packet_loss_rate
             ):
                 return None
-            changed_links.add(lid)
 
         if not changed_links and not changed_nodes:
             return set()
         return {
-            sid for sid, service in self.controller.services.items() if service.category == "background"
-            and (not self.controller.active_paths.get(sid) or not self.controller.active_nodes.get(sid)
-                 or changed_links.intersection(self.controller.active_paths[sid])
-                 or changed_nodes.intersection(self.controller.active_nodes[sid]))
+            sid for sid, service in self.controller.services.items()
+            if not self.controller.active_paths.get(sid) or not self.controller.active_nodes.get(sid)
+            or changed_links.intersection(self.controller.active_paths[sid])
+            or changed_nodes.intersection((*self.controller.active_nodes[sid], service.src_node_id, service.dst_node_id))
         }
+
+    @staticmethod
+    def _endpoint_pair(detail: dict[str, Any]) -> frozenset[str]:
+        if detail.get("srcNodeId") and detail.get("dstNodeId"):
+            return frozenset((detail["srcNodeId"], detail["dstNodeId"]))
+        return frozenset()
+
+    @staticmethod
+    def _listed_service_changed(listed: dict[str, Any], detail: dict[str, Any]) -> bool:
+        for field in ("status", "srcNodeId", "dstNodeId", "priority", "serviceType", "category"):
+            if field in listed and listed[field] != detail.get(field):
+                return True
+        requirements = listed.get("requirement") or {}
+        known_requirements = detail.get("requirement") or {}
+        if any(known_requirements.get(key) != value for key, value in requirements.items()):
+            return True
+        if "path" not in listed:
+            return False
+        path = listed["path"]
+        known_path = detail.get("path") or {}
+        if path is None or "segments" in path:
+            return _extract_link_ids_from_path(path) != _extract_link_ids_from_path(known_path)
+        return bool(path.get("pathId") and known_path.get("pathId") and path["pathId"] != known_path["pathId"])
 
     def sync_snapshot(
         self, *, refresh_background: bool = True, changed_background_ids: set[str] | None = None,
+        changed_service_ids: set[str] | None = None, fresh_rx_ids: set[str] | None = None,
         events: Sequence[dict[str, Any]] = (),
+        check_progress: Callable[[], None] | None = None,
     ) -> CapacityController:
         """重读拓扑和业务清单，用已核对的路径重建容量账本。"""
         started = time.perf_counter()
-        topo = self.client.get_topology(agent_id=self.ops_agent.agent_id)
-        links_raw = self.client.get_links(agent_id=self.ops_agent.agent_id)
-        services_raw = self.client.get_services(agent_id=self.ops_agent.agent_id)
+        agent_id = self.ops_agent.agent_id
+        if self.config.parallel_service_details and self.config.detail_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(3, self.config.detail_workers)) as executor:
+                topology = executor.submit(self.client.get_topology, agent_id=agent_id)
+                links = executor.submit(self.client.get_links, agent_id=agent_id)
+                services = executor.submit(self.client.get_services, agent_id=agent_id)
+                topo, links_raw, services_raw = topology.result(), links.result(), services.result()
+        else:
+            topo = self.client.get_topology(agent_id=agent_id)
+            links_raw = self.client.get_links(agent_id=agent_id)
+            services_raw = self.client.get_services(agent_id=agent_id)
+        if check_progress is not None:
+            check_progress()
 
         nodes_map = {n.node_id: n for n in (_parse_online_node(item) for item in (topo.get("nodes") or []))}
         links_map = {l.link_id: l for l in (_parse_online_link(item) for item in links_raw)}
@@ -692,49 +779,57 @@ class OnlineClosedLoopRunner:
         services_map: dict[str, Service] = {}
         initial_paths: dict[str, tuple[str, ...]] = {}
         service_actuals: dict[str, dict[str, Any]] = {}
+        detail_ts: dict[str, int] = {}
 
         listed = {str(item["serviceId"]): item for item in services_raw}
         service_status = {sid: str(item.get("status") or "running") for sid, item in listed.items()}
         service_cats = {sid: _infer_service_category(item) for sid, item in listed.items()}
         active_ids = [sid for sid, status in service_status.items() if status not in {"stopped", "finished"}]
-        cache = {sid: self._bgv_detail_cache[sid] for sid in active_ids if sid in self._bgv_detail_cache}
+        cache = {sid: self._service_detail_cache[sid] for sid in active_ids if sid in self._service_detail_cache}
+        previous_services = self.controller.services if self.controller is not None else {}
+        old_pairs = {sid: frozenset((service.src_node_id, service.dst_node_id))
+                     for sid, service in previous_services.items()}
+        old_pairs.update({sid: pair for sid, detail in self._service_detail_cache.items()
+                          if (pair := self._endpoint_pair(detail))})
+        delisted = (previous_services.keys() | self._service_detail_cache.keys()) - set(active_ids)
+        changed_pairs = {old_pairs.get(sid) for sid in delisted}
 
-        impacted = None if refresh_background else self._background_paths_to_refresh(graph, events)
+        impacted = None if refresh_background or None in changed_pairs else self._affected_paths_to_refresh(graph, events)
         if impacted is None:
-            fetched_map = self._read_service_details(active_ids)
+            fetched_map = self._read_service_details(active_ids, check_progress=check_progress)
         else:
-            fields = ("status", "srcNodeId", "dstNodeId", "priority", "serviceType")
-            dirty = impacted | (changed_background_ids or set())
-            for sid in active_ids:
-                if service_cats[sid] != "background" or sid not in cache or any(
-                    listed[sid][key] != cache[sid][key]
-                    for key in fields if key in listed[sid] and key in cache[sid]
-                ):
+            dirty = impacted | (changed_background_ids or set()) | (changed_service_ids or set()) | (fresh_rx_ids or set())
+            pairs = {sid: self._endpoint_pair(item) or old_pairs.get(sid) for sid, item in listed.items()}
+            for event in events:
+                payload = event.get("payload") or {}
+                if event.get("type") == "service_state_changed":
+                    sid = str(payload.get("serviceId") or "")
                     dirty.add(sid)
-            fetched_map = self._read_service_details([sid for sid in active_ids if sid in dirty])
+                    if payload.get("pathChanged"):
+                        changed_pairs.update((old_pairs.get(sid), pairs.get(sid)))
+            for sid in active_ids:
+                if (sid not in cache or self._listed_service_changed(listed[sid], cache[sid])
+                        or (pairs.get(sid) and pairs[sid] in changed_pairs)):
+                    dirty.add(sid)
+            fetched_map = self._read_service_details(
+                [sid for sid in active_ids if sid in dirty], check_progress=check_progress,
+            )
             # A changed path can update the forwarding flow shared by services on the same endpoint pair.
-            assert self.controller is not None
-            pairs = {
-                sid: frozenset((item["srcNodeId"], item["dstNodeId"]))
-                for sid, item in listed.items() if item.get("srcNodeId") and item.get("dstNodeId")
-            }
-            changed_pairs = set()
-            for sid, service in self.controller.services.items():
-                pair = frozenset((service.src_node_id, service.dst_node_id))
-                pairs.setdefault(sid, pair)
-                if sid not in fetched_map:
-                    continue
-                observed = _extract_link_ids_from_path((fetched_map[sid] or {}).get("path"))
-                if observed != self.controller.active_paths.get(sid):
-                    changed_pairs.update((pair, pairs[sid]))
-            fetched_map.update(self._read_service_details([
-                sid for sid in active_ids if sid not in fetched_map and pairs.get(sid) in changed_pairs
-            ]))
+            for sid, fetched in fetched_map.items():
+                detail = fetched or {}
+                previous = cache.get(sid, {})
+                if (_extract_link_ids_from_path(detail.get("path")) != _extract_link_ids_from_path(previous.get("path"))
+                        or self._endpoint_pair(detail) != old_pairs.get(sid)):
+                    changed_pairs.update((old_pairs.get(sid), pairs.get(sid), self._endpoint_pair(detail)))
+            fetched_map.update(self._read_service_details(
+                [sid for sid in active_ids if sid not in fetched_map and pairs.get(sid) and pairs[sid] in changed_pairs],
+                check_progress=check_progress,
+            ))
 
         for sid in active_ids:
             if sid in fetched_map:
                 detail = fetched_map[sid]
-                if detail is not None and service_cats.get(sid) == "background":
+                if detail is not None:
                     cache[sid] = detail
             else:
                 detail = cache.get(sid)
@@ -751,6 +846,8 @@ class OnlineClosedLoopRunner:
             services_map[sid] = svc
             if isinstance(detail.get("actual"), dict):
                 service_actuals[sid] = dict(detail["actual"])
+            if isinstance(detail.get("tsUs"), int) and detail["tsUs"] > 0:
+                detail_ts[sid] = detail["tsUs"]
             path_links = _extract_link_ids_from_path(detail.get("path"))
             if path_links:
                 initial_paths[sid] = path_links
@@ -786,17 +883,22 @@ class OnlineClosedLoopRunner:
 
         self.service_status = service_status
         self.service_actuals = service_actuals
+        self._service_detail_ts = detail_ts
         self.controller = ctrl
-        self._bgv_detail_cache = cache
+        self._publish_rx_path_reviews(ctrl, time.monotonic())
+        self._service_detail_cache = cache
         background_reads = sum(service_cats[sid] == "background" for sid in fetched_map)
+        background_reused = sum(service_cats[sid] == "background" for sid in active_ids if sid not in fetched_map)
         self._snapshot_stats = {
             "elapsedMs": round((time.perf_counter() - started) * 1000, 3),
             "fullBackgroundRefresh": impacted is None,
             "backgroundDetailReads": background_reads,
-            "backgroundDetailsReused": len(active_ids) - len(fetched_map),
+            "backgroundDetailsReused": background_reused,
             "managedDetailReads": len(fetched_map) - background_reads,
+            "managedDetailsReused": len(active_ids) - len(fetched_map) - background_reused,
         }
         self._snapshot_required = False
+        self._snapshot_requires_full_refresh = False
         return ctrl
 
     def _remember_failed_path(
@@ -808,6 +910,7 @@ class OnlineClosedLoopRunner:
             evaluation = evaluate_path(ctrl.graph, svc, links, require_simple=True)
             if not evaluation.structural_errors:
                 self._rx_failed_node_seqs.setdefault(sid, set()).add(evaluation.node_ids)
+            self._failed_path_context[sid] = snapshot_key(ctrl, exclude_route_of=sid)
         self._failed_path_updated_at[sid] = time.monotonic()
 
     def _track_rejection(self, submission: dict[str, Any]) -> None:
@@ -840,14 +943,72 @@ class OnlineClosedLoopRunner:
 
     def _invalidates_snapshot(self, event: dict[str, Any]) -> bool:
         kind = str(event.get("type") or "")
-        if kind.startswith(("link_", "node_")):
+        if kind != "service_state_changed":
             return True
         payload = event.get("payload") or {}
         status = payload.get("status")
-        return kind == "service_state_changed" and (
-            bool(payload.get("pathChanged"))
-            or (bool(status) and status != self.service_status.get(payload.get("serviceId")))
-        )
+        sid = payload.get("serviceId")
+        if kind == "service_state_changed" and payload.get("pathChanged") and self.controller is not None:
+            service = self.controller.services.get(sid)
+            event_ts = event.get("tsUs")
+            if service and isinstance(event_ts, int) and event_ts > 0:
+                pair = {service.src_node_id, service.dst_node_id}
+                if all(self._service_detail_ts.get(peer.service_id, 0) >= event_ts
+                       for peer in self.controller.services.values()
+                       if {peer.src_node_id, peer.dst_node_id} == pair):
+                    return bool(status) and status != self.service_status.get(sid)
+        return not sid or bool(payload.get("pathChanged")) or (bool(status) and status != self.service_status.get(sid))
+
+    def _check_snapshot_events(
+        self, start: int, record: dict[str, Any], *, topology_only: bool = False, full_refresh: bool = False,
+    ) -> None:
+        if self._event_thread is None:
+            return
+        error = self._drain_event_queue()
+        if error is not None:
+            if error.http_status in {401, 403} or error.code == 1002:
+                raise error
+            record["eventPollError"] = str(error)
+        superseding = [
+            event.get("eventId") for event in self._buffered_events[start:]
+            if (not topology_only or str(event.get("type") or "").startswith(("link_", "node_")))
+            and self._invalidates_snapshot(event)
+        ]
+        if superseding or (error is not None and not full_refresh):
+            raise _SnapshotSuperseded(superseding, full_refresh=error is not None)
+
+    def _sync_event_safe_snapshot(
+        self, record: dict[str, Any], *, is_initial_tick: bool = False,
+        events: Sequence[dict[str, Any]] = (), changed_service_ids: set[str] | None = None,
+        fresh_rx_ids: set[str] | None = None, record_stats: bool = True,
+    ) -> CapacityController | None:
+        previous = self.controller
+        prior_status, prior_actuals = self.service_status, self.service_actuals
+        prior_times, prior_cache = self._service_detail_ts, self._service_detail_cache
+        full_refresh = is_initial_tick or self._snapshot_requires_full_refresh or "eventPollError" in record
+        read_complete = False
+        try:
+            ctrl = self.sync_snapshot(
+                refresh_background=full_refresh, changed_service_ids=changed_service_ids,
+                fresh_rx_ids=fresh_rx_ids, events=events,
+                check_progress=lambda: self._check_snapshot_events(
+                    len(events), record, topology_only=True, full_refresh=full_refresh,
+                ),
+            )
+            read_complete = True
+            if record_stats:
+                record["snapshotStats"] = self._snapshot_stats
+            self._check_snapshot_events(len(events), record, full_refresh=full_refresh)
+            return ctrl
+        except _SnapshotSuperseded as exc:
+            self.controller = previous
+            self.service_status, self.service_actuals = prior_status, prior_actuals
+            self._service_detail_ts, self._service_detail_cache = prior_times, prior_cache
+            self._snapshot_required = True
+            self._snapshot_requires_full_refresh = full_refresh or exc.full_refresh
+            record["snapshotSupersededBy"] = exc.event_ids
+            record["snapshotReadCancelled"] = not read_complete
+            return None
 
     def _read_service_detail(self, service_id: str) -> dict[str, Any] | None:
         try:
@@ -858,11 +1019,27 @@ class OnlineClosedLoopRunner:
                 return None
             raise
 
-    def _read_service_details(self, service_ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    def _read_service_details(
+        self, service_ids: list[str], *, check_progress: Callable[[], None] | None = None,
+    ) -> dict[str, dict[str, Any] | None]:
+        details = {}
         if self.config.parallel_service_details and len(service_ids) > 1:
             with ThreadPoolExecutor(max_workers=min(self.config.detail_workers, len(service_ids))) as executor:
-                return dict(zip(service_ids, executor.map(self._read_service_detail, service_ids), strict=True))
-        return {sid: self._read_service_detail(sid) for sid in service_ids}
+                futures = {executor.submit(self._read_service_detail, sid): sid for sid in service_ids}
+                try:
+                    for future in as_completed(futures):
+                        details[futures[future]] = future.result()
+                        if check_progress is not None:
+                            check_progress()
+                finally:
+                    for future in futures:
+                        future.cancel()
+        else:
+            for sid in service_ids:
+                details[sid] = self._read_service_detail(sid)
+                if check_progress is not None:
+                    check_progress()
+        return details
 
     def _convert_online_events(self, raw_events: Sequence[dict[str, Any]]) -> list[ScriptEvent]:
         converted: list[ScriptEvent] = []
@@ -878,10 +1055,9 @@ class OnlineClosedLoopRunner:
             payload = dict(raw.get("payload") or {})
             payload["eventId"] = raw.get("eventId")
             payload["tsUs"] = ts_us
-            if "sensedTsUs" in raw:
-                payload["sensedTsUs"] = raw["sensedTsUs"]
-            if "srcEventId" in raw:
-                payload["srcEventId"] = raw["srcEventId"]
+            for field in ("sensedTsUs", "srcEventId", "effectiveTsUs", "pollServerTsUs", "receivedMonotonicNs"):
+                if field in raw:
+                    payload[field] = raw[field]
             converted.append(
                 ScriptEvent(
                     index=self._event_seq,
@@ -938,10 +1114,15 @@ class OnlineClosedLoopRunner:
 
         now = time.monotonic()
         for sid, last_update in list(self._failed_path_updated_at.items()):
-            if has_recovery or now - last_update >= FAILED_PATH_TTL_SEC:
-                self._failed_path_updated_at.pop(sid)
-                self._rx_failed_paths.pop(sid, None)
-                self._rx_failed_node_seqs.pop(sid, None)
+            if sid in ctrl.services and not has_recovery:
+                if now - last_update < FAILED_PATH_TTL_SEC:
+                    continue
+                if self._failed_path_context.get(sid) == snapshot_key(ctrl, exclude_route_of=sid):
+                    continue
+            self._failed_path_context.pop(sid, None)
+            self._failed_path_updated_at.pop(sid, None)
+            self._rx_failed_paths.pop(sid, None)
+            self._rx_failed_node_seqs.pop(sid, None)
         if has_recovery:
             self._last_defer_at.clear()
             self._last_rejection_at.clear()
@@ -1050,6 +1231,17 @@ class OnlineClosedLoopRunner:
             path = ctrl.active_paths.get(sid)
             if not path or self.service_status.get(sid) != "running":
                 continue
+            followup = self._rx_followup.get(sid)
+            if followup and path == tuple(followup.submission["linkIds"]):
+                continue
+            if self._rx_recheck_limited(ctrl, sid):
+                if self._rx_recovered_since_review(ctrl, sid, path):
+                    self._rx_recheck_context.pop(sid)
+                elif sid in self._pending_rx and self._rx_windows.get(sid, ((), 0))[0] == path:
+                    # Keep the one already queued recheck eligible when its turn arrives.
+                    windows[sid] = self._rx_windows[sid]
+                    confirmed[sid] = self._pending_rx[sid]
+                continue
             violations = check_actual_rx_violations(
                 ctrl.services[sid], self.service_actuals.get(sid),
                 bw_margin_ratio=self.config.rx_bw_margin_ratio,
@@ -1093,6 +1285,7 @@ class OnlineClosedLoopRunner:
     def _submit_path(
         self, tick_idx: int, service: Service, link_ids: tuple[str, ...]
     ) -> dict[str, Any]:
+        prepared_ns = time.monotonic_ns()
         last_submission = self._last_path_submission_at.get(link_ids)
         if last_submission is not None:
             remaining = PATH_COOLDOWN_SEC - (time.monotonic() - last_submission)
@@ -1101,12 +1294,18 @@ class OnlineClosedLoopRunner:
 
         aid = self.resctl_agent.agent_id
         req_id = self.client.next_request_id(aid)
+        request_started_ns = time.monotonic_ns()
+        latency = {
+            "requestStartedMonotonicNs": request_started_ns,
+            "preSubmitWaitMs": _elapsed_ms(prepared_ns, request_started_ns),
+        }
         entry = {
             "tick": tick_idx,
             "serviceId": service.service_id,
             "requestId": req_id,
             "linkIds": list(link_ids),
             "requestStartedTsUs": time.time_ns() // 1_000,
+            "latency": latency,
         }
         try:
             receipt = self.client.set_service_path(
@@ -1130,19 +1329,28 @@ class OnlineClosedLoopRunner:
                 result = "error"
             entry.update(result=result, errorCode=exc.code, reason=str(exc))
         finally:
+            received_ns = time.monotonic_ns()
+            latency["submitRoundTripMs"] = _elapsed_ms(request_started_ns, received_ns)
             entry["responseReceivedTsUs"] = time.time_ns() // 1_000
             self._last_path_submission_at[link_ids] = time.monotonic()
+        if entry["result"] == "accepted":
+            latency["acceptanceObservedMonotonicNs"] = received_ns
+        self._service_detail_cache.pop(service.service_id, None)
+        if entry["result"] != "accepted":
+            self._snapshot_required = True
         if entry["result"] in {"accepted", "transport_uncertain"}:
-            pair = {service.src_node_id, service.dst_node_id}
-            for sid, detail in list(self._bgv_detail_cache.items()):
-                if {detail.get("srcNodeId"), detail.get("dstNodeId")} == pair:
-                    self._bgv_detail_cache.pop(sid)
+            pair = frozenset((service.src_node_id, service.dst_node_id))
+            for sid, detail in list(self._service_detail_cache.items()):
+                if self._endpoint_pair(detail) == pair:
+                    self._service_detail_cache.pop(sid)
                     self._snapshot_required = True
         self.submission_logs.append(entry)
         return entry
 
     def _confirm_path(self, submission: dict[str, Any]) -> dict[str, Any]:
         sid = submission["serviceId"]
+        latency = submission.setdefault("latency", {})
+        started_ns = time.monotonic_ns()
         try:
             path = self.client.get_service_path(sid, agent_id=self.resctl_agent.agent_id)
         except SimulatorAPIError as exc:
@@ -1154,6 +1362,13 @@ class OnlineClosedLoopRunner:
             if exc.code == 1003 or (exc.code is None and exc.http_status == 404):
                 return {"status": "unavailable", "code": exc.code}
             raise
+        finally:
+            received_ns = time.monotonic_ns()
+            prior = latency.get("lastReadback", {})
+            latency["lastReadback"] = {
+                "attempt": prior.get("attempt", 0) + 1,
+                "roundTripMs": _elapsed_ms(started_ns, received_ns),
+            }
 
         actual_links = list(_extract_link_ids_from_path(path) or ())
         path_id = path.get("pathId") if path else None
@@ -1161,43 +1376,142 @@ class OnlineClosedLoopRunner:
         matching_id = not expected_id or not path_id or expected_id == path_id
         confirmed = actual_links == submission["linkIds"] and matching_id
         if confirmed:
+            request_started_ns = latency.get("requestStartedMonotonicNs")
+            if request_started_ns is not None:
+                latency["submitToConfirmedReadbackMs"] = _elapsed_ms(request_started_ns, received_ns)
+            effective_ts = path.get("effectiveTsUs") if path else None
+            effective_source = "path_readback"
+            if type(effective_ts) is not int or effective_ts <= 0:
+                effective_ts = submission.get("effectiveTsUs")
+                effective_source = "submit_receipt"
+            if type(effective_ts) is int and effective_ts > 0:
+                latency["effectiveServerTsUs"] = effective_ts
+                latency["effectiveTimestampSource"] = effective_source
+                for event in latency.get("linkedEvents", ()):
+                    event["eventToEffectiveServerMs"] = _server_elapsed_ms(event["eventStartTsUs"], effective_ts)
             self._last_reroute_at[sid] = time.monotonic()
             self._last_observed_paths[sid] = tuple(actual_links)
             self._rx_windows.pop(sid, None)
             if "rxBefore" in submission:
-                prior = self._rx_followup.get(sid)
-                if prior:
-                    prior[1]["rxReview"]["status"] = "SUPERSEDED_BY_NEW_PATH"
+                if sid in self._rx_followup:
+                    self._finish_rx_followup(sid, "SUPERSEDED_BY_NEW_PATH")
+                now = time.monotonic()
+                timeout = max(
+                    RX_REVIEW_MIN_TIMEOUT_SEC, self.config.rx_reroute_cooldown_sec + 2 * self.config.rx_check_interval_sec,
+                )
                 submission["rxReview"] = {"status": "AWAITING_FRESH_RX"}
-                self._rx_followup[sid] = (time.monotonic() + 1, submission)
+                self._rx_followup[sid] = _RxFollowup(submission, now + 1, now + timeout)
         return {
             "status": "confirmed" if confirmed else "mismatch",
             "pathId": path_id,
             "linkIds": actual_links,
             "effectiveTime": path.get("effectiveTime") if path else None,
             "effectiveTsUs": path.get("effectiveTsUs") if path else None,
+            "readbackTsUs": path.get("tsUs") if path else None,
         }
 
-    def _review_confirmed_rx(self, ctrl: CapacityController) -> None:
-        for sid, (ready_at, submission) in list(self._rx_followup.items()):
-            if time.monotonic() < ready_at:
-                continue
-            actual = self.service_actuals.get(sid, {})
+    def _rx_timestamp(self, sid: str, actual: dict[str, Any]) -> tuple[int, str]:
+        for field in ("sampleTsUs", "tsUs"):
+            stamp = actual.get(field)
+            if isinstance(stamp, int) and stamp > 0:
+                return stamp, "rx_sample"
+        return self._service_detail_ts.get(sid, 0), "service_detail"
+
+    @staticmethod
+    def _has_complete_rx(actual: dict[str, Any]) -> bool:
+        return actual.get("packetsExpected") != 0 and all(
+            isinstance(actual.get(field), (int, float)) and math.isfinite(actual[field])
+            for field in ("avgDelayMs", "jitterMs", "packetLossRate", "effBwBps")
+        )
+
+    @staticmethod
+    def _review_rx_violations(service: Service, actual: dict[str, Any]) -> list[str]:
+        reasons = check_actual_rx_violations(service, actual, bw_margin_ratio=1.0)
+        return reasons or (["RX_REPORTED_QOS_UNMET"] if actual.get("qosMeet") is False else [])
+
+    def _rx_recheck_limited(self, ctrl: CapacityController, sid: str) -> bool:
+        context = self._rx_recheck_context.get(sid)
+        return context is not None and context == snapshot_key(ctrl, exclude_route_of=sid)
+
+    def _rx_recovered_since_review(self, ctrl: CapacityController, sid: str, path: tuple[str, ...]) -> bool:
+        history = self._rx_path_review_history.get(sid, {}).get(path)
+        if history is None:
+            return False
+        actual = self.service_actuals.get(sid, {})
+        observed, _ = self._rx_timestamp(sid, actual)
+        return (
+            observed >= history[1]["observedTsUs"] + RX_WINDOW_US
+            and self._has_complete_rx(actual)
+            and not self._review_rx_violations(ctrl.services[sid], actual)
+        )
+
+    def _publish_rx_path_reviews(self, ctrl: CapacityController, now: float) -> None:
+        ctrl.rx_path_reviews = {}
+        for sid, history in self._rx_path_review_history.items():
+            if sid in ctrl.services and (recent := {
+                path: evidence for path, (recorded_at, evidence) in history.items()
+                if now - recorded_at < RX_PATH_REVIEW_TTL_SEC
+            }):
+                ctrl.rx_path_reviews[sid] = recent
+
+    def _finish_rx_followup(self, sid: str, status: str) -> None:
+        submission = self._rx_followup.pop(sid).submission
+        review = submission["rxReview"]
+        if "observedTsUs" not in review:
+            review["status"] = status
+        review["followupStatus"] = status
+        self._ops_audit.record_rx_review(submission)
+
+    def _review_confirmed_rx(self, ctrl: CapacityController) -> dict[str, list[str]]:
+        now = time.monotonic()
+        queued = {}
+        for sid in self._rx_path_review_history.keys() - ctrl.services.keys():
+            self._rx_path_review_history.pop(sid)
+        for sid in self._rx_recheck_context.keys() - ctrl.services.keys():
+            self._rx_recheck_context.pop(sid)
+
+        for sid, followup in list(self._rx_followup.items()):
+            submission = followup.submission
+            path = tuple(submission["linkIds"])
             if sid not in ctrl.services:
-                status = "SERVICE_EXPIRED"
-            elif tuple(submission["linkIds"]) != ctrl.active_paths.get(sid):
-                status = "PATH_CHANGED_AGAIN"
-            elif actual.get("packetsExpected") == 0 or not all(
-                actual.get(field) is not None
-                for field in ("avgDelayMs", "jitterMs", "packetLossRate", "effBwBps")
-            ):
-                self._rx_followup[sid] = (time.monotonic() + self.config.rx_check_interval_sec, submission)
+                self._finish_rx_followup(sid, "SERVICE_EXPIRED")
                 continue
-            else:
-                reasons = check_actual_rx_violations(
-                    ctrl.services[sid], actual, bw_margin_ratio=self.config.rx_bw_margin_ratio,
-                )
-                status = "RX_STILL_DEGRADED" if reasons else "RX_SAMPLE_MEETS_THRESHOLDS"
+            if path != ctrl.active_paths.get(sid):
+                self._finish_rx_followup(sid, "PATH_CHANGED_AGAIN")
+                continue
+            if now >= followup.expires_at:
+                self._finish_rx_followup(sid, "RX_REVIEW_TIMEOUT")
+                continue
+            if now < followup.next_at:
+                continue
+            followup.next_at = min(followup.expires_at, now + self.config.rx_check_interval_sec)
+            actual = self.service_actuals.get(sid, {})
+            observed_ts, timestamp_source = self._rx_timestamp(sid, actual)
+            confirmation = submission.get("confirmation", {})
+            effective_ts = confirmation.get("effectiveTsUs") or submission.get("effectiveTsUs")
+            # A successful readback proves the path was already active at the server's response time.
+            anchor_ts = effective_ts or confirmation.get("readbackTsUs")
+            before_ts = submission.get("rxBeforeTsUs")
+            if (
+                not isinstance(anchor_ts, int) or anchor_ts <= 0
+                or observed_ts < anchor_ts + RX_WINDOW_US
+                or (isinstance(before_ts, int) and observed_ts <= before_ts)
+                or observed_ts < followup.last_sample_ts_us + RX_WINDOW_US
+            ):
+                continue
+            followup.last_sample_ts_us = observed_ts
+            if not self._has_complete_rx(actual):
+                followup.consecutive_bad = 0
+                continue
+
+            reasons = self._review_rx_violations(ctrl.services[sid], actual)
+            status = "RX_STILL_DEGRADED" if reasons else "RX_SAMPLE_MEETS_THRESHOLDS"
+            evidence = {
+                "requestId": submission.get("requestId"), "observedTsUs": observed_ts, "status": status,
+                "timestampSource": timestamp_source, "remainingViolations": reasons, "after": actual,
+            }
+            review = submission["rxReview"]
+            if "observedTsUs" not in review:
                 before = submission["rxBefore"] or {}
                 improved = [
                     field for field in ("avgDelayMs", "jitterMs", "packetLossRate", "effBwBps")
@@ -1206,11 +1520,50 @@ class OnlineClosedLoopRunner:
                         else float(actual[field]) < float(before[field])
                     )
                 ]
-                submission["rxReview"].update(after=actual, remainingViolations=reasons, improvedMetrics=improved)
-                if reasons:
-                    self._ops_audit.disposition(sid, "RECHECK", status, ctrl.state_version)
-            submission["rxReview"]["status"] = status
-            self._rx_followup.pop(sid)
+                review.update(
+                    evidence, effectiveTsUs=effective_ts, improvedMetrics=improved,
+                    windowAnchorTsUs=anchor_ts, windowAnchorSource="effective_time" if effective_ts else "path_readback",
+                )
+            review["latestSample"] = evidence
+            if evidence["requestId"]:
+                history = self._rx_path_review_history.setdefault(sid, {})
+                history.pop(path, None)
+                history[path] = (now, evidence)
+                if len(history) > RX_PATH_REVIEW_LIMIT:
+                    history.pop(next(iter(history)))
+
+            if not reasons:
+                self._rx_recheck_context.pop(sid, None)
+                self._finish_rx_followup(sid, status)
+                continue
+            self._ops_audit.disposition(sid, "RECHECK", status, ctrl.state_version)
+            if not self.config.enable_rx_trigger:
+                self._finish_rx_followup(sid, "RX_RECHECK_DISABLED")
+                continue
+            if self._rx_recheck_limited(ctrl, sid):
+                self._finish_rx_followup(sid, "RX_RECHECK_LIMIT_REACHED")
+                continue
+            followup.consecutive_bad += 1
+            review["consecutiveBadWindows"] = followup.consecutive_bad
+            if followup.consecutive_bad < max(2, self.config.rx_confirmation_windows):
+                review["followupStatus"] = "AWAITING_DISTINCT_RX"
+            elif (
+                now - self._last_reroute_at.get(sid, -float("inf")) < self.config.rx_reroute_cooldown_sec
+                or now - self._last_defer_at.get(sid, -float("inf")) < self.config.defer_cooldown_sec
+                or self._rejection_cooling(sid, now)
+            ):
+                review["followupStatus"] = "AWAITING_RX_RECHECK_COOLDOWN"
+            else:
+                self._rx_recheck_context[sid] = snapshot_key(ctrl, exclude_route_of=sid)
+                self._rx_windows[sid] = (path, followup.consecutive_bad)
+                if path not in self._rx_failed_paths.get(sid, ()):
+                    self._remember_failed_path(ctrl, sid, path)
+                self._finish_rx_followup(sid, "RX_RECHECK_QUEUED")
+                queued[sid] = reasons
+                continue
+            self._ops_audit.record_rx_review(submission)
+        self._publish_rx_path_reviews(ctrl, now)
+        return queued
 
     @staticmethod
     def _summarize_backend_stats(work_orders: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1253,6 +1606,7 @@ class OnlineClosedLoopRunner:
                 self._ops_audit.record_submission(submission, previous.state_version)
             record["pathConfirmation"] = {
                 "serviceId": submission["serviceId"], "requestId": submission["requestId"], **confirmation,
+                "readbackTiming": submission["latency"]["lastReadback"],
             }
             if confirmation["status"] == "pending":
                 record["waitCode"] = confirmation["code"]
@@ -1274,6 +1628,21 @@ class OnlineClosedLoopRunner:
             elif not polled_events:
                 self._collect_event_pages(self._buffered_events.append)
             raw_events = self._buffered_events.copy()
+            if raw_events:
+                record["eventTimings"] = [
+                    {
+                        "eventId": event.get("eventId"),
+                        "eventTsUs": event.get("tsUs"),
+                        "sensedLocalTsUs": event.get("sensedTsUs"),
+                        "pollServerTsUs": event.get("pollServerTsUs"),
+                        "eventToPollResponseServerMs": _server_elapsed_ms(
+                            event.get("tsUs"), event.get("pollServerTsUs"),
+                        ),
+                        "pollRoundTripMs": event.get("pollRoundTripMs"),
+                        "pollBufferWaitMs": event.get("pollBufferWaitMs"),
+                    }
+                    for event in raw_events
+                ]
             is_initial_tick = is_initial_tick or self.controller is None
             now = time.monotonic()
             check_rx = self.config.enable_rx_trigger and (
@@ -1282,15 +1651,14 @@ class OnlineClosedLoopRunner:
                 or now - self._last_rx_check_at >= self.config.rx_check_interval_sec
             )
 
-            review_due = not self.config.enable_rx_trigger and any(
-                now >= ready for ready, _ in self._rx_followup.values()
-            )
-            event_retry_due = any(
-                sid in self._last_rejection_at and not self._rejection_cooling(sid, now)
-                for sid in audit.pending_events
-            )
+            fresh_rx_ids = {sid for sid, followup in self._rx_followup.items() if now >= followup.next_at}
+            review_due = not self.config.enable_rx_trigger and bool(fresh_rx_ids)
+            retry_ids = {
+                sid for sid in audit.pending_events
+                if sid in self._last_rejection_at and not self._rejection_cooling(sid, now)
+            }
             needs_snapshot = (bool(raw_events) or is_initial_tick or check_rx or self._snapshot_required
-                              or review_due or event_retry_due)
+                              or review_due or bool(retry_ids) or "eventPollError" in record)
             if not needs_snapshot and not self._pending_services:
                 return record
 
@@ -1302,28 +1670,16 @@ class OnlineClosedLoopRunner:
             }
             ctrl = self.controller
             if needs_snapshot:
-                prior_status, prior_actuals, prior_cache = self.service_status, self.service_actuals, self._bgv_detail_cache
-                ctrl = self.sync_snapshot(
-                    refresh_background=is_initial_tick or "eventPollError" in record,
-                    changed_background_ids=changed_services,
-                    events=raw_events,
+                if check_rx and ctrl is not None:
+                    managed_categories = set(self.config.manage_categories) & {"test"}
+                    fresh_rx_ids.update(sid for sid, service in ctrl.services.items()
+                                        if service.category in managed_categories)
+                ctrl = self._sync_event_safe_snapshot(
+                    record, is_initial_tick=is_initial_tick, events=raw_events,
+                    changed_service_ids=changed_services | retry_ids, fresh_rx_ids=fresh_rx_ids,
                 )
-                record["snapshotStats"] = self._snapshot_stats
-                if self._event_thread is not None:
-                    error = self._drain_event_queue()
-                    if error is not None:
-                        if error.http_status in {401, 403} or error.code == 1002:
-                            raise error
-                        record["eventPollError"] = str(error)
-                    superseding = [ev.get("eventId") for ev in self._buffered_events[len(raw_events):]
-                                   if self._invalidates_snapshot(ev)]
-                    if superseding:
-                        # Keep the last coherent snapshot and reevaluate with the buffered changes.
-                        self.controller = previous
-                        self.service_status, self.service_actuals, self._bgv_detail_cache = prior_status, prior_actuals, prior_cache
-                        self._snapshot_required = True
-                        record["snapshotSupersededBy"] = superseding
-                        return record
+                if ctrl is None:
+                    return record
         except SimulatorAPIError as exc:
             if exc.code not in SIMULATION_WAIT_CODES:
                 raise
@@ -1342,7 +1698,11 @@ class OnlineClosedLoopRunner:
         )
         if needs_snapshot:
             audit.snapshot(ctrl, self.service_status, initial=is_initial_tick, rx=set(self._rx_windows) | set(rx_degraded))
-            self._review_confirmed_rx(ctrl)
+            review_rechecks = self._review_confirmed_rx(ctrl)
+            target_sids.extend(sid for sid in review_rechecks if sid not in target_sids)
+            rx_degraded.update(review_rechecks)
+        else:
+            self._publish_rx_path_reviews(ctrl, time.monotonic())
         script_events = self._convert_online_events(raw_events)
         rx_only_new = set(rx_degraded.keys())
         non_rx_new = set(target_sids) - rx_only_new
@@ -1377,8 +1737,8 @@ class OnlineClosedLoopRunner:
             sid: self._event_wait_reason(sid, now) for sid in audit.pending_events.keys() - target_ids
             if audit.services[sid]["state"] == "RECHECK"
         })
-        for sid in target_ids:
-            audit.first_queued.setdefault(sid, tick_idx)
+        queue_now_ns = time.monotonic_ns()
+        audit.enqueue(target_ids, tick_idx, queue_now_ns)
 
         tracked = (target_ids | audit.pending_events.keys()).intersection(ctrl.services)
         self._pending_topology_events = {
@@ -1395,20 +1755,32 @@ class OnlineClosedLoopRunner:
             if ctrl.active_paths.get(sid) is None
             or not evaluate_path(ctrl.graph, ctrl.services[sid], ctrl.active_paths[sid], require_simple=True).passed
         }
-        target_sids = sorted(
-            target_ids,
-            key=lambda sid: (
-                sid in audit.blocked,
-                sid in self._rx_failed_paths and sid in self._last_reroute_at,
-                self.config.prioritize_topology_events and not any(
-                    event.event_type.startswith(("link_", "node_"))
-                    for event in self._pending_topology_events.get(sid, ())
-                ),
-                sid not in broken_sids,
-                service_priority_key(ctrl.services[sid], ctrl.priority_policy)[:2],
-                audit.first_queued[sid], sid,
-            ),
-        )
+        def order_queue(service_ids: Sequence[str], now_ns: int) -> tuple[list[str], dict[str, Any]]:
+            windows = {sid: audit.queue_window(sid, now_ns) for sid in service_ids}
+
+            def priority(sid: str) -> tuple:
+                queued_at = audit.first_queued_ns[sid]
+                service_priority = service_priority_key(ctrl.services[sid], ctrl.priority_policy)
+                if now_ns - queued_at >= EVENT_WINDOW_US * 1_000:
+                    return (0, queued_at, service_priority)
+                window = windows[sid]
+                urgent = window["status"] == "OPEN"
+                return (
+                    1 if urgent else 2, window["remainingUs"] if urgent else 0,
+                    sid in audit.blocked,
+                    sid in self._rx_failed_paths and sid in self._last_reroute_at,
+                    self.config.prioritize_topology_events and not any(
+                        event.event_type.startswith(("link_", "node_"))
+                        for event in self._pending_topology_events.get(sid, ())
+                    ),
+                    sid not in broken_sids,
+                    service_priority[:2],
+                    queued_at, sid,
+                )
+
+            return sorted(service_ids, key=priority), windows
+
+        target_sids, record["queueWindows"] = order_queue(list(target_ids), queue_now_ns)
         time_sec = script_events[-1].time if script_events else 0
         pending = deque(target_sids)
         work_orders: list[dict[str, Any]] = []
@@ -1419,6 +1791,9 @@ class OnlineClosedLoopRunner:
         order_limit = self.config.max_work_orders_per_tick
         suppressed: list[str] = []
         while pending and (order_limit is None or len(work_orders) < order_limit):
+            if work_orders:
+                ordered, _ = order_queue([sid for sid in pending if sid in ctrl.services], time.monotonic_ns())
+                pending = deque(ordered)
             chunk = [pending.popleft() for _ in range(min(len(pending), self.config.chunk_size))]
             chunk = [sid for sid in chunk if sid in ctrl.services]
             if not chunk:
@@ -1451,6 +1826,11 @@ class OnlineClosedLoopRunner:
             work_order_events = self._work_order_events(related_events, ctrl, chunk)
             previous_paths = {sid: list(ctrl.active_paths.get(sid) or ()) for sid in chunk}
             dispatch_ts_us = time.time_ns() // 1_000
+            diagnose_started_ns = time.monotonic_ns()
+            queue_wait = {
+                sid: _elapsed_ms(audit.first_queued_ns[sid], diagnose_started_ns)
+                for sid in chunk if sid in audit.first_queued_ns
+            }
             work_order = self.ops_agent.diagnose(
                 ctrl,
                 work_order_id=wo_id,
@@ -1459,6 +1839,7 @@ class OnlineClosedLoopRunner:
                 target_service_ids=chunk,
                 newly_added_ids=newly_added,
             )
+            diagnose_finished_ns = time.monotonic_ns()
             for item in work_order.affected_services:
                 sid = item["serviceId"]
                 rx_reasons = self._pending_rx.pop(sid, None)
@@ -1471,7 +1852,9 @@ class OnlineClosedLoopRunner:
                     item["impactRole"] = "RX_ACTUAL_DEGRADED"
                     item["failureReasons"] = list(item["failureReasons"]) + rx_reasons
 
+            decision_started_ns = time.monotonic_ns()
             agent_report = self.resctl_agent.handle_work_order(work_order, ctrl)
+            decision_finished_ns = time.monotonic_ns()
             work_orders.append({
                 "workOrderId": wo_id,
                 "dispatchTsUs": dispatch_ts_us,
@@ -1479,17 +1862,24 @@ class OnlineClosedLoopRunner:
                 "eventIds": [event["attrs"]["eventId"] for event in work_order.events_summary],
                 "affectedServices": work_order.affected_services,
                 "backendStats": agent_report["backendStats"],
+                "latency": {
+                    "queueWaitMsByService": queue_wait,
+                    "diagnoseMs": _elapsed_ms(diagnose_started_ns, diagnose_finished_ns),
+                    "decisionMs": _elapsed_ms(decision_started_ns, decision_finished_ns),
+                },
             })
             tool_call_count += agent_report["toolCallCount"]
             illegal_attempts += agent_report["illegalAttempts"]
             illegal_mutations += agent_report["executedIllegalMutations"]
             chunk_decisions = agent_report["decisions"]
             decisions.update(chunk_decisions)
-            tool_no_path = {
-                call["arguments"]["service_id"]: call["result"]["failureReason"]
+            searches = {
+                call["arguments"]["service_id"]: call["result"]
                 for call in agent_report["toolCalls"]
-                if call["tool"] == "find_paths" and call["result"].get("searchStatus") == "NO_PATH"
+                if call["tool"] == "find_paths"
             }
+            verified_no_path = agent_report["backendStats"].get("backend") == "verified_no_path"
+            queue_starts = {sid: (audit.first_queued[sid], audit.first_queued_ns[sid]) for sid in chunk}
             linked_events = {}
             for item in work_order.affected_services:
                 sid = item["serviceId"]
@@ -1497,10 +1887,24 @@ class OnlineClosedLoopRunner:
                 action = decision.get("action", "RECHECK")
                 if action == "APPLY_PATH":
                     audit.link_candidate(sid, decision["linkIds"], decision.get("nodeIds", ()))
-                assessment = item.get("teammateRouteAssessment", {}).get("capacitySearch", {})
-                if action == "DEFER" and (sid in tool_no_path or assessment.get("status") == "NO_PATH"):
-                    reason = assessment.get("failureCode") or str(tool_no_path.get(sid) or "NO_PATH").split(":", 1)[0]
-                    cut_links = frozenset(row["linkId"] for row in assessment.get("bandwidthCut", ()))
+                search = searches.get(sid, {})
+                # Only a ResCtl check on the work-order snapshot can certify a cache entry.
+                confirmed_no_path = (
+                    search.get("searchStatus") == SEARCH_STATUS_NO_PATH
+                    and search.get("stateVersion") == work_order.state_version
+                ) or (not search and verified_no_path and ctrl.state_version == work_order.state_version)
+                if action == "DEFER" and confirmed_no_path:
+                    failure = search.get("failureReason") or decision.get("reason") or SEARCH_STATUS_NO_PATH
+                    reason = str(failure).partition(":")[0]
+                    assessment = item.get("teammateRouteAssessment", {})
+                    capacity = assessment.get("capacitySearch", {})
+                    cut = (
+                        capacity.get("bandwidthCut", ())
+                        if capacity.get("failureCode") == reason
+                        and assessment.get("snapshotVersion", work_order.state_version) == work_order.state_version
+                        else ()
+                    )
+                    cut_links = frozenset(row["linkId"] for row in cut)
                     audit.blocked[sid] = BlockedDiagnosis(diagnosis_keys[sid], reason, wo_id, cut_links)
                 else:
                     audit.blocked.pop(sid, None)
@@ -1522,9 +1926,28 @@ class OnlineClosedLoopRunner:
             ]
             for idx, (sid, link_ids) in enumerate(pending_paths):
                 submission = self._submit_path(tick_idx, ctrl.services[sid], link_ids)
+                latency = submission["latency"]
+                latency["decisionToSubmitMs"] = _elapsed_ms(
+                    decision_finished_ns, latency["requestStartedMonotonicNs"],
+                )
+                accepted_ns = latency.get("acceptanceObservedMonotonicNs")
+                if accepted_ns is not None:
+                    latency["decisionToObservedAcceptanceMs"] = _elapsed_ms(decision_finished_ns, accepted_ns)
+                latency["linkedEvents"] = []
+                for event_index in linked_events[sid]:
+                    event = audit.events[event_index]
+                    timing = {
+                        "eventIndex": event_index, "eventId": event["eventId"], "eventTsUs": event.get("tsUs"),
+                        "eventStartTsUs": event.get("queueWindowStartTsUs") or event.get("tsUs"),
+                    }
+                    sensed_ns = event.get("receivedMonotonicNs")
+                    if accepted_ns is not None and type(sensed_ns) is int and sensed_ns <= accepted_ns:
+                        timing["pollReceiptToObservedAcceptanceMs"] = _elapsed_ms(sensed_ns, accepted_ns)
+                    latency["linkedEvents"].append(timing)
                 submission.update(
                     workOrderId=wo_id, snapshotVersion=work_order.state_version, opsEventIndexes=linked_events[sid],
                     previousPath=previous_paths[sid], rxBefore=self.service_actuals.get(sid),
+                    rxBeforeTsUs=self._service_detail_ts.get(sid),
                 )
                 submissions.append(submission)
                 if submission["result"] in {"accepted", "transport_uncertain"}:
@@ -1548,18 +1971,24 @@ class OnlineClosedLoopRunner:
                 pending.extendleft(reversed(unsubmitted))
                 for remaining_sid in unsubmitted:
                     del decisions[remaining_sid]
+                    audit.first_queued[remaining_sid], audit.first_queued_ns[remaining_sid] = queue_starts[remaining_sid]
                     if linked_events[remaining_sid]:
                         audit.pending_events.setdefault(remaining_sid, set()).update(linked_events[remaining_sid])
                 self._snapshot_required = True
                 if "waitCode" not in record:
                     try:
-                        ctrl = self.sync_snapshot(refresh_background=False)
+                        refreshed = self._sync_event_safe_snapshot(
+                            record, changed_service_ids={sid}, record_stats=False,
+                        )
+                        if refreshed is None:
+                            break
+                        ctrl = refreshed
                     except SimulatorAPIError as exc:
                         if exc.code not in SIMULATION_WAIT_CODES:
                             raise
                         record["waitCode"] = exc.code
                 break
-            if "waitCode" in record:
+            if "waitCode" in record or self._snapshot_requires_full_refresh or "snapshotSupersededBy" in record:
                 break
 
         self._pending_services.update(pending)
@@ -1589,17 +2018,27 @@ class OnlineClosedLoopRunner:
 
     def _collect_event_pages(self, enqueue) -> None:
         while not self._event_stop.is_set():
+            started_ns = time.monotonic_ns()
             response = self.client.poll_events(
                 since_ts_us=self._event_poll_cursor, limit=EVENT_PAGE_SIZE, agent_id=self.ops_agent.agent_id,
             )
+            received_ns = time.monotonic_ns()
+            sensed = time.time_ns() // 1_000
+            timing = {
+                "sensedTsUs": sensed,
+                "receivedMonotonicNs": received_ns,
+                "pollRoundTripMs": _elapsed_ms(started_ns, received_ns),
+            }
+            server_ts = response.get("pollServerTsUs")
+            if type(server_ts) is int and server_ts > 0:
+                timing["pollServerTsUs"] = server_ts
             events = response.get("events") or []
             cursor = max(
                 int(response.get("nextSinceTsUs") or 0),
                 max((int(event.get("tsUs") or 0) for event in events), default=0),
             )
-            sensed = time.time_ns() // 1_000
             for event in events:
-                enqueue({**event, "sensedTsUs": sensed})
+                enqueue({**event, **timing})
             advanced = cursor > self._event_poll_cursor
             self._event_poll_cursor = max(self._event_poll_cursor, cursor)
             if len(events) < EVENT_PAGE_SIZE or not advanced:
@@ -1629,6 +2068,9 @@ class OnlineClosedLoopRunner:
             if isinstance(item, SimulatorAPIError):
                 error = item
             else:
+                received_ns = item.get("receivedMonotonicNs")
+                if type(received_ns) is int:
+                    item["pollBufferWaitMs"] = _elapsed_ms(received_ns, time.monotonic_ns())
                 self._buffered_events.append(item)
 
     def run(
@@ -1679,6 +2121,8 @@ class OnlineClosedLoopRunner:
         if self._buffered_events:
             self._ops_audit.events_without_snapshot(self._convert_online_events(self._buffered_events))
             self._buffered_events.clear()
+        for sid in list(self._rx_followup):
+            self._finish_rx_followup(sid, "RUN_ENDED_BEFORE_RX_REVIEW")
         self._ops_audit.finish_pending_events()
 
         accepted_count = sum(1 for s in self.submission_logs if s.get("result") == "accepted")
@@ -1734,7 +2178,7 @@ class OnlineClosedLoopRunner:
             rec = self.run_once(tick_idx=tick_idx, is_initial_tick=(tick_idx == 1))
             if trace_file is not None and (
                 rec["acted"] or rec["eventsCount"] or rec.get("suppressedServiceIds")
-                or rec.get("snapshotSupersededBy")
+                or "snapshotStats" in rec or "snapshotSupersededBy" in rec
                 or "waitCode" in rec or "pathConfirmation" in rec or "eventPollError" in rec
             ):
                 with trace_file.open("a", encoding="utf-8") as fh:

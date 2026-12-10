@@ -8,11 +8,15 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
-from b03_offline.agents import RuleDecisionBackend
+from b03_offline.agents import ResCtlAgent, RuleDecisionBackend
 from b03_offline.capacity import CapacityController
 from b03_offline.data_loader import Link, LinkParams, Node, Position, QoSRequirement, Service
 from b03_offline.graph import NetworkGraph
-from b03_offline.online_adapter import OfficialSimulatorClient, OnlineClosedLoopRunner, OnlineRunnerConfig
+from b03_offline.online_adapter import (
+    FAILED_PATH_TTL_SEC, RX_PATH_REVIEW_TTL_SEC, RX_REVIEW_MIN_TIMEOUT_SEC,
+    OfficialSimulatorClient, OnlineClosedLoopRunner, OnlineRunnerConfig, SimulatorAPIError,
+)
+from b03_offline.ops_audit import OpsAudit
 from b03_offline.remote_ops import RemoteOpsAgent
 from b03_offline.teammate_ops import TeammateOpsAgent
 
@@ -246,16 +250,19 @@ class TestOpsBadcases(unittest.TestCase):
         sid = "TSV0020"
         ctrl = make_route_fixture(sid, [("L1", "A", "D", 10_000_000, 0, "up")], ("L1",))
         client = Mock(spec=OfficialSimulatorClient)
-        client.get_service_path.return_value = {"segments": [{"type": "link", "id": "L1"}]}
+        client.get_service_path.return_value = {
+            "segments": [{"type": "link", "id": "L1"}], "effectiveTsUs": 5_000_000,
+        }
         runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
         before = {"avgDelayMs": 20, "jitterMs": 2, "packetLossRate": 0.3, "effBwBps": 200_000}
         submission = {"serviceId": sid, "linkIds": ["L1"], "rxBefore": before}
         with patch("b03_offline.online_adapter.time.monotonic", return_value=10) as clock:
-            self.assertEqual(runner._confirm_path(submission)["status"], "confirmed")
+            submission["confirmation"] = runner._confirm_path(submission)
+            self.assertEqual(submission["confirmation"]["status"], "confirmed")
             runner._review_confirmed_rx(ctrl)
             self.assertEqual(submission["rxReview"]["status"], "AWAITING_FRESH_RX")
             clock.return_value = 12
-            runner.service_actuals[sid] = {**before, "packetLossRate": 0.1, "effBwBps": 500_000}
+            runner.service_actuals[sid] = {**before, "packetLossRate": 0.1, "effBwBps": 500_000, "tsUs": 6_000_000}
             runner._review_confirmed_rx(ctrl)
         self.assertEqual(submission["rxReview"]["status"], "RX_STILL_DEGRADED")
         self.assertEqual(submission["rxReview"]["improvedMetrics"], ["packetLossRate", "effBwBps"])
@@ -381,8 +388,8 @@ class TestOpsBadcases(unittest.TestCase):
                              status="running", pathChanged=False), "tsUs": 9_000_000 + i}
                     for i, sid in enumerate(notified)
                 ] + [event("EVT010", "link_state_changed", linkId="L00015")]}
-                scoped_refresh = runner._background_paths_to_refresh
-                with (patch.object(runner, "_background_paths_to_refresh", side_effect=
+                scoped_refresh = runner._affected_paths_to_refresh
+                with (patch.object(runner, "_affected_paths_to_refresh", side_effect=
                                    (lambda *_: None) if full_refresh else scoped_refresh),
                       patch("b03_offline.online_adapter.time.time_ns", side_effect=lambda: int((10 + now) * 1e9))):
                     result = runner.run_once(tick_idx=2)
@@ -392,6 +399,7 @@ class TestOpsBadcases(unittest.TestCase):
                 self.assertEqual(result["submissions"][0]["confirmation"]["status"], "confirmed")
                 self.assertEqual(runner.controller.active_paths["BGV0250"], ("L6",))
                 self.assertEqual(result["snapshotStats"]["backgroundDetailReads"], 250 if full_refresh else 8)
+                self.assertEqual(result["snapshotStats"]["managedDetailReads"], 26 if full_refresh else 1)
                 self.assertEqual(result["submissions"][0]["responseReceivedTsUs"] <= 70_000_000, not full_refresh)
 
     def test_snapshot_reuses_only_unchanged_background_reservations(self):
@@ -411,8 +419,8 @@ class TestOpsBadcases(unittest.TestCase):
             rows[sid]["path"]["segments"][0]["id"] = "L2" if sid in {"TSV0015", "BGV0001"} else "L4"
         client.get_service_detail.reset_mock()
         ctrl = runner.sync_snapshot(refresh_background=False, changed_background_ids={"BGV0002"})
-        self.assertEqual([item.args[0] for item in client.get_service_detail.call_args_list],
-                         ["TSV0015", "BGV0002", "BGV0001", "BGV0003"])
+        self.assertEqual({item.args[0] for item in client.get_service_detail.call_args_list},
+                         {"TSV0015", "BGV0002", "BGV0001", "BGV0003"})
         self.assertEqual(ctrl.active_paths["BGV0001"], ("L2",))
         self.assertEqual(ctrl.active_paths["BGV0003"], ("L4",))
         self.assertEqual(ctrl.active_paths["BGV0004"], ("L5",))
@@ -422,6 +430,113 @@ class TestOpsBadcases(unittest.TestCase):
         runner.sync_snapshot(refresh_background=False)
         self.assertEqual(client.get_service_detail.call_count, len(rows))
         self.assertTrue(runner._snapshot_stats["fullBackgroundRefresh"])
+
+    def test_due_rx_review_reads_only_its_service_and_notified_services(self):
+        sid, notified_sid = "TSV0015", "TSV0016"
+        sample = {"avgDelayMs": 1, "jitterMs": 0, "packetLossRate": 0, "effBwBps": 1_000_000}
+        links = [online_link("L1", "A", "D"), online_link("L2", "B", "E"), online_link("L3", "C", "F")]
+        for rx_enabled in (False, True):
+            with self.subTest(rx_enabled=rx_enabled):
+                rows = {
+                    sid: route_readback(sid, "A", "D", ("L1",), actual=sample),
+                    notified_sid: route_readback(notified_sid, "B", "E", ("L2",), actual=sample),
+                    "TSV0017": route_readback("TSV0017", "C", "F", ("L3",), actual=sample),
+                    "BGV0001": route_readback("BGV0001", "A", "D", ("L1",)),
+                }
+                client = online_replay(rows, links)
+                runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                    enable_rx_trigger=rx_enabled, rx_check_interval_sec=10,
+                ))
+                with patch("b03_offline.online_adapter.time.monotonic", return_value=10) as clock:
+                    runner.sync_snapshot()
+                    runner._last_rx_check_at = 10
+                    submission = {
+                        "serviceId": sid, "linkIds": ["L1"], "rxBefore": {}, "effectiveTsUs": 5_000_000,
+                    }
+                    submission["confirmation"] = runner._confirm_path(submission)
+                    rows[sid]["tsUs"] = 6_000_000
+                    if rx_enabled:
+                        client.poll_events.return_value = {
+                            "events": [event("EVT003", "service_state_changed", serviceId=notified_sid)],
+                        }
+                    clock.return_value = 12
+                    client.get_service_detail.reset_mock()
+                    result = runner.run_once(tick_idx=2)
+                expected = [sid, notified_sid] if rx_enabled else [sid]
+                self.assertEqual([call.args[0] for call in client.get_service_detail.call_args_list], expected)
+                self.assertEqual(result["snapshotStats"]["managedDetailsReused"], 3 - len(expected))
+                self.assertEqual(result["snapshotStats"]["backgroundDetailsReused"], 1)
+                self.assertEqual(submission["rxReview"]["status"], "RX_SAMPLE_MEETS_THRESHOLDS")
+
+    def test_event_poll_error_during_scoped_refresh_requires_full_resync(self):
+        sid = "TSV0015"
+        rows = {
+            sid: route_readback(sid, "A", "D", ("L1",)),
+            "BGV0001": route_readback("BGV0001", "B", "E", ("L2",)),
+        }
+        client = online_replay(rows, [online_link("L1", "A", "D"), online_link("L2", "B", "E")])
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        previous = runner.sync_snapshot()
+        cache = runner._service_detail_cache
+        runner._event_thread = Mock()
+        runner._initial_events_ready.set()
+        runner._event_queue.put(event("EVT003", "service_state_changed", serviceId=sid))
+        read = client.get_service_detail.side_effect
+
+        def read_and_inject_error(service_id, **kwargs):
+            runner._event_queue.put(SimulatorAPIError("poll failed", endpoint="/events"))
+            return read(service_id, **kwargs)
+
+        client.get_service_detail.side_effect = read_and_inject_error
+        cancelled = runner.run_once(tick_idx=2)
+        self.assertTrue(cancelled["snapshotReadCancelled"])
+        self.assertEqual(cancelled["eventPollError"], "poll failed")
+        self.assertIs(runner._service_detail_cache, cache)
+        self.assertIs(runner.controller, previous)
+        self.assertTrue(runner._snapshot_requires_full_refresh)
+        client.set_service_path.assert_not_called()
+
+        client.get_service_detail.reset_mock(side_effect=True)
+        client.get_service_detail.side_effect = read
+        repaired = runner.run_once(tick_idx=3)
+        self.assertTrue(repaired["snapshotStats"]["fullBackgroundRefresh"])
+        self.assertEqual(client.get_service_detail.call_count, len(rows))
+        self.assertFalse(runner._snapshot_requires_full_refresh)
+
+    def test_accepted_path_invalidates_managed_and_background_peer_cache(self):
+        sid, peer, background, unrelated = "TSV0015", "TSV0016", "BGV0001", "TSV0017"
+        links = [online_link("L1", "A", "D"), online_link("L2", "A", "D"), online_link("L3", "B", "E")]
+        rows = {
+            sid: route_readback(sid, "A", "D", ("L1",)),
+            peer: route_readback(peer, "D", "A", ("L1",)),
+            background: route_readback(background, "A", "D", ("L1",)),
+            unrelated: route_readback(unrelated, "B", "E", ("L3",)),
+        }
+        client = online_replay(rows, links)
+        client.get_services.side_effect = lambda **_: [
+            {key: value for key, value in row.items() if key not in {"actual", "path"}} for row in rows.values()
+        ]
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        ctrl = runner.sync_snapshot()
+        self.assertEqual(runner._submit_path(2, ctrl.services[sid], ("L2",))["result"], "accepted")
+        for key in (peer, background):
+            rows[key]["path"] = deepcopy(rows[sid]["path"])
+        self.assertTrue(runner._snapshot_required)
+        client.get_service_detail.reset_mock()
+        result = runner.run_once(tick_idx=3)
+        self.assertEqual([call.args[0] for call in client.get_service_detail.call_args_list], [sid, peer, background])
+        self.assertEqual(result["snapshotStats"]["managedDetailsReused"], 1)
+        self.assertEqual(runner.controller.active_paths, {
+            sid: ("L2",), peer: ("L2",), background: ("L2",), unrelated: ("L3",),
+        })
+
+        rows[sid]["status"] = "finished"
+        for key in (peer, background):
+            rows[key]["path"]["segments"][0]["id"] = "L1"
+        client.get_service_detail.reset_mock()
+        refreshed = runner.sync_snapshot(refresh_background=False)
+        self.assertEqual([call.args[0] for call in client.get_service_detail.call_args_list], [peer, background])
+        self.assertEqual(refreshed.active_paths, {peer: ("L1",), background: ("L1",), unrelated: ("L3",)})
 
     def test_event_during_snapshot_is_rechecked_before_any_path_submission(self):
         links = [online_link("L00015", "A", "D"), online_link("L2", "A", "D")]
@@ -450,3 +565,336 @@ class TestOpsBadcases(unittest.TestCase):
         self.assertEqual(fresh["eventIds"], ["EVT2644", "EVT010"])
         self.assertEqual(fresh["submissions"][0]["linkIds"], ["L2"])
         self.assertEqual(fresh["submissions"][0]["confirmation"]["status"], "confirmed")
+
+    def test_undersized_uhf_excludes_parallel_substitution_in_both_agents(self):
+        sid = "TSV0014"
+        ctrl = make_route_fixture(sid, [
+            ("UHF", "A", "D", 220_000, 0, "up"),
+            ("PARALLEL", "A", "D", 29_000_000, 0, "up"),
+            ("L1", "A", "B", 29_000_000, 0, "up"),
+            ("L2", "B", "D", 29_000_000, 0, "up"),
+        ], ("UHF",))
+        assessment = diagnose(ctrl, sid)["teammateRouteAssessment"]
+        parallel = next(route for route in assessment["alternatives"] if route["links"] == ["PARALLEL"])
+        self.assertFalse(parallel["nodeSequenceChanged"])
+        self.assertFalse(parallel["pathPolicyEligible"])
+        self.assertEqual([c["linkIds"] for c in ctrl.find_paths(sid)["candidates"]], [["L1", "L2"]])
+        ctrl.graph.links["L2"].status = "down"
+        self.assertEqual(ctrl.find_paths(sid)["searchStatus"], "NO_PATH")
+
+    def test_failed_ring_history_survives_its_own_path_switch_and_age(self):
+        sid = "TSV0010"
+        ctrl = make_route_fixture(sid, [
+            ("AB", "A", "B", 5_000_000, 0, "up"), ("BD", "B", "D", 5_000_000, 0, "up"),
+            ("AC", "A", "C", 5_000_000, 0, "up"), ("CD", "C", "D", 5_000_000, 0, "up"),
+        ], ("AB", "BD"))
+        runner = OnlineClosedLoopRunner(Mock(spec=OfficialSimulatorClient), RuleDecisionBackend())
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=0) as clock:
+            runner._remember_failed_path(ctrl, sid, ("AB", "BD"))
+            ctrl.active_paths[sid] = ("AC", "CD")
+            ctrl.active_nodes[sid] = ("A", "C", "D")
+            ctrl.ledger.reserve_observed_path(ctrl.services[sid], ctrl.active_paths[sid], ctrl.active_nodes[sid])
+            for attempt in (1, 2):
+                clock.return_value = attempt * (FAILED_PATH_TTL_SEC + 1)
+                runner._select_target_services(ctrl, [], is_initial_tick=False, check_rx=False)
+                self.assertIn(("AB", "BD"), ctrl.failed_paths[sid])
+                self.assertEqual(ctrl.find_paths(sid)["searchStatus"], "NO_PATH")
+            ctrl.graph.links["AB"].status = "down"
+            runner._select_target_services(ctrl, [], is_initial_tick=False, check_rx=False)
+            self.assertNotIn(sid, ctrl.failed_paths)
+
+    def test_rx_review_requires_post_effective_window_and_full_bandwidth(self):
+        sid = "TSV0024"
+        ctrl = make_route_fixture(sid, [("L1", "A", "D", 10_000_000, 0, "up")], ("L1",))
+        client = Mock(spec=OfficialSimulatorClient)
+        client.get_service_path.return_value = {
+            "segments": [{"type": "link", "id": "L1"}], "effectiveTsUs": 5_000_000,
+        }
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        sample = {"avgDelayMs": 1, "jitterMs": 0, "packetLossRate": 0, "effBwBps": 999_999}
+        submission = {"serviceId": sid, "linkIds": ["L1"], "rxBefore": sample, "rxBeforeTsUs": 4_900_000}
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=10) as clock:
+            submission["confirmation"] = runner._confirm_path(submission)
+            runner.service_actuals[sid] = sample
+            clock.return_value = 12
+            runner._service_detail_ts[sid] = 5_999_999
+            runner._review_confirmed_rx(ctrl)
+            self.assertEqual(submission["rxReview"]["status"], "AWAITING_FRESH_RX")
+            clock.return_value = 23
+            runner._service_detail_ts[sid] = 6_000_000
+            runner._review_confirmed_rx(ctrl)
+        self.assertEqual(submission["rxReview"]["status"], "RX_STILL_DEGRADED")
+        self.assertEqual(submission["rxReview"]["observedTsUs"], 6_000_000)
+        self.assertTrue(submission["rxReview"]["remainingViolations"][0].startswith("RX_BW_BELOW_REQ"))
+
+    def test_confirmed_rx_recheck_requires_distinct_windows_and_is_bounded(self):
+        sid = "TSV0024"
+        sample = {"avgDelayMs": 1, "jitterMs": 0, "packetLossRate": 0, "effBwBps": 500_000}
+        rows = {sid: route_readback(sid, "A", "D", ("OLD",), actual=sample)}
+        rows[sid]["tsUs"] = 4_000_000
+        links = [
+            {**online_link("OLD", "A", "D"), "status": "down"},
+            online_link("AB", "A", "B"), online_link("BD", "B", "D"),
+        ]
+        client = online_replay(rows, links)
+        client.get_service_path.side_effect = lambda sid, **_: {**rows[sid]["path"], "effectiveTsUs": 5_000_000}
+        client.poll_events.side_effect = [
+            {"events": [event("EVT003", "link_state_changed", linkId="OLD", event="down")]},
+            *({"events": []} for _ in range(5)),
+        ]
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            enable_rx_trigger=True, rx_confirmation_windows=1, rx_check_interval_sec=1, rx_reroute_cooldown_sec=10,
+        ))
+        with patch("b03_offline.online_adapter.time.monotonic", return_value=10) as clock:
+            first = runner.run_once(tick_idx=1)
+            submission = first["submissions"][0]
+            self.assertEqual(submission["confirmation"]["status"], "confirmed")
+            for tick, now, detail_ts, expected_status in (
+                (2, 12, 6_000_000, "AWAITING_DISTINCT_RX"),
+                (3, 14, 6_500_000, "AWAITING_DISTINCT_RX"),
+                (4, 16, 7_000_000, "AWAITING_RX_RECHECK_COOLDOWN"),
+                (5, 21, 8_000_000, "RX_RECHECK_QUEUED"),
+                (6, 22, 9_000_000, "RX_RECHECK_QUEUED"),
+            ):
+                with self.subTest(tick=tick):
+                    clock.return_value = now
+                    rows[sid]["tsUs"] = detail_ts
+                    result = runner.run_once(tick_idx=tick)
+                    self.assertEqual(result["acted"], tick == 5)
+                    self.assertEqual(submission["rxReview"]["followupStatus"], expected_status)
+
+            review = submission["rxReview"]
+            self.assertEqual(review["status"], "RX_STILL_DEGRADED")
+            self.assertEqual(review["observedTsUs"], 6_000_000)
+            self.assertEqual(review["latestSample"]["observedTsUs"], 8_000_000)
+            audit = runner._ops_audit.report()
+            impact = next(row for row in audit["events"] if row["eventId"] == "EVT003")["services"][sid]
+            self.assertEqual(impact["state"], "PATH_CONFIRMED")
+            self.assertEqual(impact["rxReview"]["requestId"], impact["requestId"])
+            self.assertEqual(audit["services"][sid]["pathDelivery"]["state"], "PATH_CONFIRMED")
+            self.assertEqual(audit["services"][sid]["rxReview"]["followupStatus"], "RX_RECHECK_QUEUED")
+            current_evidence = runner.controller.rx_path_reviews[sid][("AB", "BD")]
+            self.assertEqual(current_evidence["timestampSource"], "service_detail")
+            self.assertEqual(current_evidence["requestId"], submission["requestId"])
+
+            clock.return_value = 21 + RX_PATH_REVIEW_TTL_SEC
+            self.assertNotIn(sid, runner.sync_snapshot().rx_path_reviews)
+        client.set_service_path.assert_called_once()
+
+    def test_confirmed_rx_uses_sample_timestamp_and_reports_terminal_outcomes(self):
+        sid = "TSV0024"
+        for outcome in ("PATH_CHANGED_AGAIN", "SERVICE_EXPIRED", "RX_REVIEW_TIMEOUT"):
+            with self.subTest(outcome=outcome):
+                ctrl = make_route_fixture(sid, [("L1", "A", "D", 10_000_000, 0, "up")], ("L1",))
+                client = Mock(spec=OfficialSimulatorClient)
+                client.get_service_path.return_value = {
+                    "segments": [{"type": "link", "id": "L1"}], "effectiveTsUs": 5_000_000,
+                }
+                runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+                    enable_rx_trigger=True, rx_check_interval_sec=1,
+                ))
+                submission = {"serviceId": sid, "linkIds": ["L1"], "requestId": "request", "rxBefore": {}}
+                with patch("b03_offline.online_adapter.time.monotonic", return_value=0) as clock:
+                    submission["confirmation"] = runner._confirm_path(submission)
+                    runner.service_actuals[sid] = {
+                        "avgDelayMs": 1, "jitterMs": 0, "packetLossRate": 0, "effBwBps": 1, "sampleTsUs": 6_000_000,
+                    }
+                    clock.return_value = 2
+                    self.assertEqual(runner._review_confirmed_rx(ctrl), {})
+                    runner._service_detail_ts[sid] = 8_000_000
+                    clock.return_value = 4
+                    self.assertEqual(runner._review_confirmed_rx(ctrl), {})
+                    runner.service_actuals[sid]["sampleTsUs"] = 6_500_000
+                    clock.return_value = 6
+                    self.assertEqual(runner._review_confirmed_rx(ctrl), {})
+                    review = submission["rxReview"]
+                    self.assertEqual(review["consecutiveBadWindows"], 1)
+                    self.assertEqual(review["timestampSource"], "rx_sample")
+                    if outcome == "PATH_CHANGED_AGAIN":
+                        ctrl.active_paths[sid] = None
+                    elif outcome == "SERVICE_EXPIRED":
+                        ctrl.services.pop(sid)
+                    else:
+                        runner.service_actuals[sid].update(sampleTsUs=7_000_000, effBwBps=float("nan"))
+                        clock.return_value = 8
+                        self.assertEqual(runner._review_confirmed_rx(ctrl), {})
+                        self.assertEqual(review["latestSample"]["observedTsUs"], 6_000_000)
+                        clock.return_value = RX_REVIEW_MIN_TIMEOUT_SEC
+                    self.assertEqual(runner._review_confirmed_rx(ctrl), {})
+                self.assertEqual(review["status"], "RX_STILL_DEGRADED")
+                self.assertEqual(review["followupStatus"], outcome)
+
+    def test_rx_result_is_linked_to_the_matching_submission_request(self):
+        sid = "TSV0024"
+        audit = OpsAudit()
+        audit.events[1] = {"services": {sid: {}}}
+        audit.events[2] = {"services": {sid: {}}}
+        confirmed = {"serviceId": sid, "result": "accepted", "confirmation": {"status": "confirmed"}}
+        old = {**confirmed, "requestId": "old", "opsEventIndexes": [1, 2]}
+        new = {**confirmed, "requestId": "new", "opsEventIndexes": [2]}
+        audit.record_submission(old, 1)
+        audit.record_submission(new, 2)
+        old["rxReview"] = {"status": "RX_SAMPLE_MEETS_THRESHOLDS", "followupStatus": "RX_SAMPLE_MEETS_THRESHOLDS"}
+        audit.record_rx_review(old)
+
+        first_impact = audit.events[1]["services"][sid]
+        second_impact = audit.events[2]["services"][sid]
+        self.assertEqual(first_impact["state"], "PATH_CONFIRMED")
+        self.assertEqual(first_impact["reason"], "PATH_CONFIRMED")
+        self.assertEqual(first_impact["rxReview"]["requestId"], "old")
+        self.assertNotIn("rxReview", second_impact)
+        self.assertNotIn("rxReview", audit.services[sid])
+
+        new["rxReview"] = {"status": "RX_STILL_DEGRADED", "followupStatus": "RX_RECHECK_QUEUED"}
+        audit.record_rx_review(new)
+        self.assertEqual(second_impact["state"], "PATH_CONFIRMED")
+        self.assertEqual(second_impact["reason"], "PATH_CONFIRMED")
+        self.assertEqual(second_impact["rxReview"]["requestId"], "new")
+        self.assertEqual(audit.services[sid]["pathDelivery"]["reason"], "PATH_CONFIRMED")
+        self.assertEqual(audit.services[sid]["rxReview"], second_impact["rxReview"])
+
+    def test_topology_event_cancels_remaining_details_of_full_refresh(self):
+        links = [online_link("L1", "A", "D"), online_link("L2", "A", "D")]
+        rows = {f"BGV{i:04d}": route_readback(f"BGV{i:04d}", "A", "D", ("L1",)) for i in range(40)}
+        client = online_replay(rows, links)
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        previous = runner.sync_snapshot()
+        runner._event_thread = Mock()
+        runner._initial_events_ready.set()
+        runner._event_queue.put(event("EVT003", "link_state_changed", linkId="L1", event="up"))
+        client.get_service_detail.reset_mock()
+        read = client.get_service_detail.side_effect
+
+        def interrupt_read(sid, **kwargs):
+            if client.get_service_detail.call_count == 4:
+                runner._event_queue.put(event("EVT004", "link_state_changed", linkId="L2", event="down"))
+            return read(sid, **kwargs)
+
+        client.get_service_detail.side_effect = interrupt_read
+        cancelled = runner.run_once(tick_idx=2)
+        self.assertEqual(cancelled["snapshotSupersededBy"], ["EVT004"])
+        self.assertTrue(cancelled["snapshotReadCancelled"])
+        self.assertEqual(client.get_service_detail.call_count, 4)
+        self.assertIs(runner.controller, previous)
+        self.assertEqual([ev["eventId"] for ev in runner._buffered_events], ["EVT003", "EVT004"])
+        client.set_service_path.assert_not_called()
+
+    def test_late_path_notice_requires_fresh_readings_of_shared_forwarding(self):
+        links = [online_link("L1", "A", "D")]
+        rows = {sid: route_readback(sid, "A", "D", ("L1",)) for sid in ("BGV0001", "TSV0001")}
+        for row in rows.values():
+            row["tsUs"] = 5_000_000
+        runner = OnlineClosedLoopRunner(online_replay(rows, links), RuleDecisionBackend())
+        runner.sync_snapshot()
+        notice = event("EVT004", "service_state_changed", serviceId="BGV0001", status="running", pathChanged=True)
+        self.assertFalse(runner._invalidates_snapshot(notice))
+        runner._service_detail_ts["TSV0001"] = 3_000_000
+        self.assertTrue(runner._invalidates_snapshot(notice))
+
+    def test_only_independently_verified_no_path_skips_live_model(self):
+        sid = "TSV0016"
+        ctrl = make_route_fixture(sid, [
+            ("OLD", "A", "D", 500_000, 0, "up"), ("NEW", "A", "D", 10_000_000, 0, "down"),
+        ], ("OLD",))
+        order = TeammateOpsAgent().diagnose(ctrl, work_order_id="blocked", time_sec=1, events=[], target_service_ids=[sid])
+        backend = Mock(wraps=RuleDecisionBackend())
+        backend.model_label = "test-model"
+        resctl = ResCtlAgent(backend, retain_observed_paths=True)
+        result = resctl.handle_work_order(order, ctrl)
+        self.assertEqual(result["backendStats"]["backend"], "verified_no_path")
+        self.assertEqual(result["decisions"][sid]["action"], "DEFER")
+        self.assertEqual(ctrl.active_paths[sid], ("OLD",))
+        backend.run.assert_not_called()
+        # A no-path report alone cannot prevent ResCtl from using a feasible path.
+        ctrl.graph.links["NEW"].status = "up"
+        ctrl.graph.links["OLD"].link_type = "microwave"
+        result = resctl.handle_work_order(order, ctrl)
+        backend.run.assert_called_once()
+        self.assertEqual(result["decisions"][sid]["linkIds"], ["NEW"])
+
+    def test_capacity_search_distinguishes_no_improvement_from_no_path(self):
+        sid = "TSV0016"
+        ctrl = make_route_fixture(sid, [
+            ("OLD", "A", "D", 1_000_000, 0, "up"),
+            ("ALT1", "A", "B", 1_000_000, 0, "up"),
+            ("ALT2", "B", "D", 10_000_000, 0, "up"),
+        ], ("OLD",))
+        ctrl.rx_degraded_paths[sid] = ("OLD",)
+        ctrl.allow_shared_bottleneck_relief = True
+        self.assertEqual(ctrl.find_paths(sid, register_candidates=False)["searchStatus"], "FOUND")
+
+        ctrl.load_aware_ranking = True
+        for register_candidates in (False, True):
+            with self.subTest(register_candidates=register_candidates):
+                result = ctrl.find_paths(sid, register_candidates=register_candidates)
+                self.assertEqual(result["searchStatus"], "NO_IMPROVEMENT")
+                self.assertTrue(result["failureReason"].startswith("NO_CONGESTION_IMPROVEMENT:"))
+                self.assertEqual(result["candidates"], [])
+        assessment = diagnose(ctrl, sid)["teammateRouteAssessment"]["capacitySearch"]
+        self.assertEqual(assessment["status"], "NO_IMPROVEMENT")
+        self.assertEqual(assessment["failureCode"], "NO_CONGESTION_IMPROVEMENT")
+
+    def test_stale_ops_no_path_does_not_skip_normal_decision(self):
+        sid = "TSV0016"
+        ctrl = make_route_fixture(sid, [("L1", "A", "D", 220_000, 0, "up")], ("L1",))
+        order = TeammateOpsAgent().diagnose(
+            ctrl, work_order_id="stale-proof", time_sec=1, events=[], target_service_ids=[sid],
+        )
+        assessment = order.affected_services[0]["teammateRouteAssessment"]
+        self.assertEqual(assessment["capacitySearch"]["status"], "NO_PATH")
+        assessment["snapshotVersion"] = ctrl.state_version - 1
+        backend = Mock(wraps=RuleDecisionBackend())
+        backend.model_label = "test-model"
+        result = ResCtlAgent(backend, retain_observed_paths=True).handle_work_order(order, ctrl)
+
+        backend.run.assert_called_once()
+        self.assertEqual(result["decisions"][sid]["action"], "DEFER")
+        self.assertEqual(result["toolCalls"][0]["result"]["searchStatus"], "NO_PATH")
+
+    def test_inconclusive_resctl_search_does_not_cache_legacy_ops_no_path(self):
+        class LegacyOpsAgent(TeammateOpsAgent):
+            def diagnose(self, controller, **kwargs):
+                order = super().diagnose(controller, **kwargs)
+                for item in order.affected_services:
+                    capacity = item["teammateRouteAssessment"]["capacitySearch"]
+                    capacity.update(status="NO_PATH", failureCode="BANDWIDTH_UNSATISFIED")
+                return order
+
+        sid = "TSV0016"
+        for status, failure_code in (
+            ("SEARCH_LIMITED", "SEARCH_LIMITED"),
+            ("NO_IMPROVEMENT", "NO_CONGESTION_IMPROVEMENT"),
+        ):
+            with self.subTest(status=status):
+                if status == "SEARCH_LIMITED":
+                    links = [online_link("L1", "A", "B"), online_link("L2", "B", "D")]
+                    row = route_readback(sid, "A", "D", ())
+                    config = OnlineRunnerConfig(max_expansions=1)
+                else:
+                    links = [
+                        online_link("ACCESS", "A", "B", 1_000_000), online_link("CORE", "B", "C"),
+                        online_link("EXIT", "C", "D"), online_link("ALT1", "B", "E"),
+                        online_link("ALT2", "E", "C"),
+                    ]
+                    row = route_readback(sid, "A", "D", ("ACCESS", "CORE", "EXIT"), actual={"effBwBps": 1})
+                    config = OnlineRunnerConfig(
+                        congestion_relief=True, enable_rx_trigger=True, rx_confirmation_windows=1,
+                        rx_check_interval_sec=1, defer_cooldown_sec=0,
+                    )
+                client = online_replay({sid: row}, links)
+                runner = OnlineClosedLoopRunner(
+                    client, RuleDecisionBackend(), config=config, ops_agent=LegacyOpsAgent(),
+                )
+                for tick in (1, 2):
+                    notice = event(f"EVT{tick:03d}", "service_state_changed", serviceId=sid)
+                    client.poll_events.return_value = {"events": [notice]}
+                    with patch("b03_offline.online_adapter.time.monotonic", return_value=tick * 10):
+                        result = runner.run_once(tick_idx=tick)
+
+                    self.assertEqual(result["workOrders"][0]["backendStats"]["backend"], "rule")
+                    decision = result["decisions"][sid]
+                    self.assertEqual(decision["action"], "DEFER")
+                    self.assertTrue(decision["reason"].startswith(failure_code + ":"))
+                    self.assertNotIn(sid, runner._ops_audit.blocked)
+                self.assertEqual(runner._ops_audit.report()["suppressedNoPath"], 0)
+                client.set_service_path.assert_not_called()

@@ -22,6 +22,7 @@ AvailableBwFn = Callable[[str, str, str], int]
 SEARCH_STATUS_FOUND = "FOUND"
 SEARCH_STATUS_NO_PATH = "NO_PATH"
 SEARCH_STATUS_LIMITED = "SEARCH_LIMITED"
+SEARCH_STATUS_NO_IMPROVEMENT = "NO_IMPROVEMENT"
 NARROW_LINK_BPS = 1_000_000
 
 
@@ -120,8 +121,9 @@ def search_feasible_paths(
     prefer_wide_links: bool = False,
     unique_node_sequences: bool = False,
     deadline: float | None = None,
+    candidate_filter: Callable[[PathEvaluation], bool] | None = None,
 ) -> SearchResult:
-    """从拓扑独立搜索满足五项 QoS 的连续无环候选路径。"""
+    """搜索无环 QoS 候选，只有通过附加筛选的路径才计入候选上限。"""
     if max_candidates <= 0:
         raise ValueError(f"max_candidates 必须大于 0: {max_candidates}")
     if max_expansions <= 0:
@@ -239,6 +241,7 @@ def search_feasible_paths(
     ]
 
     candidates: list[CandidatePath] = []
+    rejected_by_filter = False
     expansions = 0
     budget_exhausted = False
     hop_limit_hit = False
@@ -257,6 +260,9 @@ def search_feasible_paths(
             if link_ids and link_ids not in excluded:
                 evaluation = evaluate_path(graph, service, link_ids, require_simple=True)
                 if evaluation.passed and evaluation.node_ids not in seen_nodes:
+                    if candidate_filter is not None and not candidate_filter(evaluation):
+                        rejected_by_filter = True
+                        continue
                     candidates.append(CandidatePath(rank=len(candidates) + 1, evaluation=evaluation))
                     if unique_node_sequences:
                         seen_nodes.add(evaluation.node_ids)
@@ -345,7 +351,7 @@ def search_feasible_paths(
         )
 
     return SearchResult(
-        status=SEARCH_STATUS_NO_PATH,
+        status=SEARCH_STATUS_NO_IMPROVEMENT if rejected_by_filter else SEARCH_STATUS_NO_PATH,
         candidates=(),
         expansions_used=expansions,
         max_expansions=max_expansions,
@@ -354,5 +360,9 @@ def search_feasible_paths(
         budget_exhausted=False,
         hop_limit_hit=False,
         transit_node_types=transit_tuple,
-        failure_reason="NO_QOS_FEASIBLE_PATH: 在全部可达无环路径中不存在同时满足五项 QoS 的路线",
+        failure_reason=(
+            "NO_IMPROVEMENT: 满足 QoS 的候选均未通过额外筛选"
+            if rejected_by_filter else
+            "NO_QOS_FEASIBLE_PATH: 在全部可达无环路径中不存在同时满足五项 QoS 的路线"
+        ),
     )

@@ -8,6 +8,8 @@ from .capacity import CapacityController
 from .data_loader import ScriptEvent
 from .qos import evaluate_path
 
+EVENT_WINDOW_US = 60_000_000
+
 
 @dataclass(frozen=True)
 class BlockedDiagnosis:
@@ -17,7 +19,7 @@ class BlockedDiagnosis:
     links: frozenset[str] = frozenset()
 
 
-def snapshot_key(controller: CapacityController) -> str:
+def snapshot_key(controller: CapacityController, *, exclude_route_of: str | None = None) -> str:
     """Compare routing inputs independently of the snapshot sequence number."""
     graph = controller.graph
     state = (
@@ -28,9 +30,10 @@ def snapshot_key(controller: CapacityController) -> str:
         sorted((nid, node.status, node.node_type) for nid, node in graph.nodes.items()),
         sorted((lid, link.src_node_id, link.dst_node_id, link.status, link.params)
                for lid, link in graph.links.items()),
-        sorted((sid, svc.src_node_id, svc.dst_node_id, svc.requirement, controller.active_paths[sid])
+        sorted((sid, svc.src_node_id, svc.dst_node_id, svc.requirement,
+                None if sid == exclude_route_of else controller.active_paths[sid])
                for sid, svc in controller.services.items()),
-        controller.ledger.reservation_signature(),
+        controller.ledger.reservation_signature(exclude_service_id=exclude_route_of),
     )
     return sha256(repr(state).encode()).hexdigest()
 
@@ -51,7 +54,50 @@ class OpsAudit:
         self.candidate_events: dict[str, set[int]] = {}
         self.blocked: dict[str, BlockedDiagnosis] = {}
         self.first_queued: dict[str, int] = {}
+        self.first_queued_ns: dict[str, int] = {}
+        self._event_clock: tuple[int, int] | None = None
         self.suppressed = 0
+
+    def enqueue(self, service_ids: set[str], tick: int, now_ns: int) -> None:
+        for sid in service_ids:
+            self.first_queued.setdefault(sid, tick)
+            self.first_queued_ns.setdefault(sid, now_ns)
+        for sid in self.first_queued.keys() - service_ids - self.pending_events.keys():
+            self._clear_queue(sid)
+
+    def _clear_queue(self, sid: str) -> None:
+        self.first_queued.pop(sid, None)
+        self.first_queued_ns.pop(sid, None)
+
+    def queue_window(self, sid: str, now_ns: int) -> dict[str, Any]:
+        candidates = [
+            self.events[index] for index in sorted(self.pending_events.get(sid, ()))
+            if self.events[index].get("queueWindowEligible")
+        ]
+        if not candidates:
+            return {"status": "UNRELATED"}
+        if not self._event_clock:
+            return {"status": "UNMEASURED", "eventId": candidates[0]["eventId"]}
+
+        server_us, received_ns = self._event_clock
+        now_us = server_us + max(0, now_ns - received_ns) // 1_000
+        windows = []
+        for event in candidates:
+            start_us = event["queueWindowStartTsUs"]
+            if start_us is None:
+                windows.append((3, 0, {"status": "UNMEASURED", "eventId": event["eventId"]}))
+                continue
+            remaining_us = start_us + EVENT_WINDOW_US - now_us
+            if start_us > now_us:
+                rank, order, status = 1, start_us, "STAGED"
+            elif remaining_us > 0:
+                rank, order, status = 0, remaining_us, "OPEN"
+            else:
+                rank, order, status = 2, -remaining_us, "MISSED"
+            windows.append((rank, order, {
+                "status": status, "eventId": event["eventId"], "remainingUs": remaining_us,
+            }))
+        return min(windows, key=lambda window: window[:2])[2]
 
     def snapshot(self, controller, statuses, *, initial: bool, rx: set[str]) -> None:
         managed = {sid for sid, service in controller.services.items() if service.category == "test"}
@@ -86,7 +132,7 @@ class OpsAudit:
     def expire(self, sid: str, version: int) -> None:
         self.disposition(sid, "EXPIRED", "SERVICE_NO_LONGER_ACTIVE", version)
         self.blocked.pop(sid, None)
-        self.first_queued.pop(sid, None)
+        self._clear_queue(sid)
         self.candidate_events.pop(sid, None)
         for index in self.pending_events.pop(sid, ()):
             self.events[index]["services"][sid].update(
@@ -114,6 +160,22 @@ class OpsAudit:
 
         for ev in events:
             attrs = ev.attrs
+            server_us, received_ns = attrs.get("pollServerTsUs"), attrs.get("receivedMonotonicNs")
+            if isinstance(server_us, int) and server_us > 0 and isinstance(received_ns, int) and (
+                self._event_clock is None or received_ns > self._event_clock[1]
+            ):
+                self._event_clock = server_us, received_ns
+            service_id = attrs.get("serviceId")
+            queue_window_eligible = ev.event_type in {
+                "link_state_changed", "link_state", "link_param_change", "link_param_changed",
+                "node_state_changed", "node_offline", "node_online", "service_add",
+            } or (
+                ev.event_type == "service_state_changed" and not attrs.get("pathChanged")
+                and (bool(attrs.get("srcEventId")) or (
+                    previous is not None and service_id in controller.services and service_id not in previous.services
+                ))
+            )
+            start_us = attrs.get("effectiveTsUs") or attrs.get("tsUs")
             impacts = {
                 sid: {"state": "QUEUED" if sid in targets else record["state"],
                       "reason": "AWAITING_WORK_ORDER" if sid in targets else record["reason"],
@@ -129,6 +191,9 @@ class OpsAudit:
                 "serviceId": attrs.get("serviceId"),
                 "status": attrs.get("status"), "pathChanged": attrs.get("pathChanged"),
                 "sensedTsUs": attrs.get("sensedTsUs"),
+                "receivedMonotonicNs": received_ns,
+                "queueWindowEligible": queue_window_eligible,
+                "queueWindowStartTsUs": start_us if isinstance(start_us, int) and start_us > 0 else None,
                 "snapshotVersion": controller.state_version, "services": impacts,
                 **({} if impacts else {"reason": "NO_MANAGED_SERVICE_DIRECTLY_AFFECTED"}),
             }
@@ -150,7 +215,7 @@ class OpsAudit:
                 reason = waiting_reasons.get(sid, reason)
             else:
                 self.pending_events.pop(sid)
-                self.first_queued.pop(sid, None)
+                self._clear_queue(sid)
             for index in indexes:
                 impact = self.events[index]["services"][sid]
                 impact.update(state=state, reason=reason, dispositionSnapshotVersion=record["snapshotVersion"])
@@ -171,6 +236,7 @@ class OpsAudit:
             self.events[event.index] = {
                 "eventId": event.attrs.get("eventId"), "srcEventId": event.attrs.get("srcEventId"),
                 "tsUs": event.attrs.get("tsUs"), "sensedTsUs": event.attrs.get("sensedTsUs"),
+                "receivedMonotonicNs": event.attrs.get("receivedMonotonicNs"),
                 "type": event.event_type, "snapshotVersion": None, "services": {},
                 "reason": "RUN_ENDED_BEFORE_SNAPSHOT",
             }
@@ -179,9 +245,11 @@ class OpsAudit:
         self, sid: str, work_order_id: str, version: int, action: str, tick: int, *, reason: str,
     ) -> list[int]:
         record = self.services[sid]
+        queued_tick = self.first_queued.get(sid, tick)
+        self._clear_queue(sid)
         record.update(
             lastWorkOrderId=work_order_id, workOrderCount=record.get("workOrderCount", 0) + 1,
-            lastQueueWaitTicks=tick - self.first_queued.pop(sid, tick),
+            lastQueueWaitTicks=tick - queued_tick,
         )
         self.candidate_events.pop(sid, None)
         events = sorted(self.pending_events.pop(sid, ()))
@@ -196,7 +264,7 @@ class OpsAudit:
         if entry is None or key != entry.key:
             return False
         self.suppressed += 1
-        self.first_queued.pop(sid, None)
+        self._clear_queue(sid)
         self.candidate_events.pop(sid, None)
         self.disposition(sid, "DEFER", entry.reason, version)
         for index in self.pending_events.pop(sid, ()):
@@ -219,10 +287,40 @@ class OpsAudit:
         else:
             state, reason = "RECHECK", str(confirmation or result).upper()
         self.disposition(sid, state, reason, version)
+        request_id = submission["requestId"]
+        delivery = {"requestId": request_id, "state": state, "reason": reason}
+        service = self.services[sid]
+        if service.get("pathDelivery", {}).get("requestId") != request_id:
+            service.pop("rxReview", None)
+        service["pathDelivery"] = delivery
         for index in submission.get("opsEventIndexes", ()):
             impact = self.events[index]["services"][sid]
+            if impact.get("requestId") != request_id:
+                impact.pop("rxReview", None)
             impact.update(state=state, reason=reason, dispositionSnapshotVersion=version,
-                          requestId=submission["requestId"], submissionResult=result)
+                          requestId=request_id, submissionResult=result)
+
+    def record_rx_review(self, submission: dict[str, Any]) -> None:
+        sid = submission["serviceId"]
+        request_id = submission.get("requestId")
+        if not request_id:
+            return
+        review = {**submission["rxReview"], "requestId": request_id}
+        finished = review.get("followupStatus") not in {None, "AWAITING_DISTINCT_RX", "AWAITING_RX_RECHECK_COOLDOWN"}
+        service = self.services.get(sid, {})
+        delivery = service.get("pathDelivery", {})
+        if delivery.get("requestId") == request_id:
+            service["rxReview"] = review
+            if finished and delivery.get("state") == "PATH_CONFIRMED":
+                delivery["reason"] = "PATH_CONFIRMED"
+                if service.get("reason") == "RX_REVIEW_PENDING":
+                    service["reason"] = "PATH_CONFIRMED"
+        for index in submission.get("opsEventIndexes", ()):
+            impact = self.events[index]["services"][sid]
+            if impact.get("requestId") == request_id:
+                impact["rxReview"] = review
+                if finished and impact.get("state") == "PATH_CONFIRMED":
+                    impact["reason"] = "PATH_CONFIRMED"
 
     def finish_pending_events(self) -> None:
         reasons = {

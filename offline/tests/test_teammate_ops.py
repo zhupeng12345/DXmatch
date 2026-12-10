@@ -3,6 +3,7 @@ import unittest
 from dataclasses import asdict
 from http.server import ThreadingHTTPServer
 from threading import Thread
+from unittest.mock import Mock, patch
 
 from b03_offline.agents import OpsAgent
 from b03_offline.capacity import CapacityController
@@ -126,7 +127,7 @@ class TestRemoteOpsAgent(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.remote = RemoteOpsAgent(f"http://127.0.0.1:{server.server_port}")
 
-    def assert_diagnosis_matches(self, controller: CapacityController, expected_status: str) -> None:
+    def assert_diagnosis_matches(self, controller: CapacityController, expected_status: str) -> dict:
         args = dict(
             work_order_id="a2a-regression",
             time_sec=180,
@@ -140,6 +141,7 @@ class TestRemoteOpsAgent(unittest.TestCase):
             assessment = order["affectedServices"][0]["teammateRouteAssessment"]
             self.assertEqual(assessment["capacitySearch"]["status"], expected_status)
         self.assertEqual(remote, local)
+        return remote["affectedServices"][0]["teammateRouteAssessment"]
 
     def test_excludes_current_path_when_alternative_lacks_capacity(self) -> None:
         controller = make_controller(reserve_alternative=True)
@@ -150,6 +152,55 @@ class TestRemoteOpsAgent(unittest.TestCase):
         controller = make_controller(max_expansions=1)
 
         self.assert_diagnosis_matches(controller, "SEARCH_LIMITED")
+
+    def test_round_trips_rx_reviews_for_requested_services(self) -> None:
+        controller = make_controller()
+        path = ("L00003", "L00004")
+        evidence = {
+            "requestId": "rx-review-1",
+            "observedTsUs": 182_000_000,
+            "status": "RX_SAMPLE_MEETS_THRESHOLDS",
+            "remainingViolations": [],
+            "after": {"effBwBps": 15_000_000, "avgDelayMs": 4},
+        }
+        controller.rx_path_reviews = {
+            "TSV0001": {path: evidence},
+            "TSV0002": {path: evidence},
+        }
+        receiving_ops = Mock(wraps=TeammateOpsAgent())
+        with (
+            patch("b03_offline.remote_ops.TeammateOpsAgent", return_value=receiving_ops),
+            patch.object(self.remote.http, "open", wraps=self.remote.http.open) as request,
+        ):
+            assessment = self.assert_diagnosis_matches(controller, "FOUND")
+
+        body = json.loads(request.call_args.args[0].data)
+        self.assertEqual(body["rx_path_reviews"], {
+            "TSV0001": [{"linkIds": list(path), "evidence": evidence}],
+        })
+        received = receiving_ops.diagnose.call_args.args[0]
+        self.assertEqual(received.rx_path_reviews, {"TSV0001": {path: evidence}})
+        candidate = assessment["capacitySearch"]["candidates"][0]
+        self.assertEqual(candidate["linkIds"], list(path))
+        self.assertEqual(candidate["rxEvidence"]["samePathRx"], evidence)
+        self.assertEqual(candidate["rxEvidence"]["remainingMargins"], [
+            {"linkId": "L00003", "direction": "UAV001->GND002", "remainingMarginBps": 90_000_000},
+            {"linkId": "L00004", "direction": "GND002->UAV002", "remainingMarginBps": 90_000_000},
+        ])
+
+    def test_legacy_snapshot_without_rx_reviews_has_empty_history(self) -> None:
+        controller = make_controller()
+        receiving_ops = Mock(wraps=TeammateOpsAgent())
+        with (
+            patch("b03_offline.remote_ops.TeammateOpsAgent", return_value=receiving_ops),
+            patch.object(self.remote.http, "open", wraps=self.remote.http.open) as request,
+        ):
+            assessment = self.assert_diagnosis_matches(controller, "FOUND")
+
+        body = json.loads(request.call_args.args[0].data)
+        self.assertNotIn("rx_path_reviews", body)
+        self.assertEqual(receiving_ops.diagnose.call_args.args[0].rx_path_reviews, {})
+        self.assertIsNone(assessment["capacitySearch"]["candidates"][0]["rxEvidence"]["samePathRx"])
 
 
 if __name__ == "__main__":

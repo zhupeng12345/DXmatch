@@ -76,6 +76,48 @@ def _make_service(
     )
 
 
+def _make_rx_congestion_controller(
+    *, add_improving_route: bool = True, max_expansions: int = 5000,
+) -> CapacityController:
+    nodes = _mini_nodes()
+    links: dict[str, Link] = {}
+    target = _make_service("TSV1", "U1", "U2", 10_000_000, priority=8)
+    services = {target.service_id: target}
+    paths: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    # The current route and 12 faster alternatives reach 91% utilization
+    # after accounting for the target. Only the last alternative is unloaded.
+    for index in range(14 if add_improving_route else 13):
+        relay = f"R{index:02d}"
+        nodes[relay] = replace(nodes["G1"], node_id=relay)
+        ingress, egress = f"L{index:02d}A", f"L{index:02d}B"
+        params = LinkParams(index + 1, 1, 100_000_000, 0, 0)
+        links[ingress] = Link(ingress, "fiber", "U1", relay, params.clone())
+        links[egress] = Link(egress, "fiber", relay, "U2", params.clone())
+        route = (ingress, egress), ("U1", relay, "U2")
+        if index == 0:
+            paths[target.service_id] = route
+        if index < 13:
+            sid = f"BGV{index:02d}"
+            services[sid] = _make_service(sid, "U1", "U2", 81_000_000, priority=1, category="background")
+            paths[sid] = route
+
+    ctrl = CapacityController(
+        NetworkGraph("rx_congestion", {}, nodes, links),
+        services,
+        capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+        max_expansions=max_expansions,
+        exclude_current_path=True,
+        load_aware_ranking=True,
+        allow_shared_bottleneck_relief=True,
+    )
+    for sid, (link_ids, node_ids) in paths.items():
+        ctrl.active_paths[sid] = link_ids
+        ctrl.active_nodes[sid] = node_ids
+        ctrl.ledger.reserve_observed_path(services[sid], link_ids, node_ids)
+    ctrl.rx_degraded_paths[target.service_id] = ctrl.active_paths[target.service_id]
+    return ctrl
+
+
 class TestP2CapacityLedgerAndContention(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -425,6 +467,13 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
             self.assertTrue(candidates[0]["deltaRelief"])
             self.assertEqual(search.call_count, 2)
 
+        incomplete = build_ctrl(relief=True)
+        incomplete.max_expansions = 2
+        incomplete_fp = incomplete.find_paths("TSV1", register_candidates=False)
+        self.assertEqual(incomplete_fp["searchStatus"], "SEARCH_LIMITED")
+        self.assertTrue(incomplete_fp["budgetExhausted"])
+        self.assertEqual(incomplete_fp["candidates"], [])
+
         applied = relief_ctrl.apply_path("TSV1", cand["candidateId"], "req-relief-1")
         self.assertTrue(applied["accepted"])
         self.assertTrue(applied["deltaRelief"])
@@ -436,6 +485,116 @@ class TestP2CapacityLedgerAndContention(unittest.TestCase):
         # 再次寻路：已只剩 1 条无法逃离的必经接入超载，必须返回空候选（零无意义震荡）
         second_fp = relief_ctrl.find_paths("TSV1")
         self.assertEqual(second_fp["candidates"], [])
+
+    def test_rx_relief_finds_improving_path_beyond_first_twelve_routes(self) -> None:
+        ctrl = _make_rx_congestion_controller()
+        result = ctrl.find_paths("TSV1")
+
+        self.assertEqual(result["searchStatus"], "FOUND")
+        self.assertEqual([path["linkIds"] for path in result["candidates"]], [["L13A", "L13B"]])
+
+    def test_rx_relief_keeps_unfinished_search_distinct_from_no_improvement(self) -> None:
+        ctrl = _make_rx_congestion_controller(max_expansions=20)
+        result = ctrl.find_paths("TSV1", register_candidates=False)
+
+        self.assertEqual(result["searchStatus"], "SEARCH_LIMITED")
+        self.assertTrue(result["budgetExhausted"])
+        self.assertFalse(result["deadlineExhausted"])
+        self.assertEqual(result["candidates"], [])
+
+    def test_rx_relief_reports_no_improvement_after_searching_all_routes(self) -> None:
+        ctrl = _make_rx_congestion_controller(add_improving_route=False)
+        result = ctrl.find_paths("TSV1", register_candidates=False)
+
+        self.assertEqual(result["searchStatus"], "NO_IMPROVEMENT")
+        self.assertEqual(result["failureReason"].split(":", 1)[0], "NO_CONGESTION_IMPROVEMENT")
+        self.assertFalse(result["budgetExhausted"])
+        self.assertEqual(result["candidates"], [])
+
+    def test_recent_path_rx_orders_only_hard_valid_rx_candidates(self) -> None:
+        ctrl = _make_rx_congestion_controller()
+        ctrl.allow_shared_bottleneck_relief = False
+        passing_path = ["L03A", "L03B"]
+        failing_path = ["L01A", "L01B"]
+        ctrl.rx_path_reviews["TSV1"] = {
+            tuple(passing_path): {
+                "requestId": "passed-before",
+                "observedTsUs": 100,
+                "status": "RX_SAMPLE_MEETS_THRESHOLDS",
+                "remainingViolations": [],
+                "after": {"effBwBps": 12_000_000},
+            },
+            tuple(failing_path): {
+                "requestId": "degraded-before",
+                "observedTsUs": 120,
+                "status": "RX_STILL_DEGRADED",
+                "remainingViolations": ["bandwidth"],
+                "after": {"effBwBps": 4_000_000},
+            },
+        }
+
+        result = ctrl.find_paths("TSV1", register_candidates=False)
+        paths = [candidate["linkIds"] for candidate in result["candidates"]]
+        self.assertEqual(paths[0], passing_path)
+        self.assertEqual(paths[1], ["L02A", "L02B"])
+        self.assertNotIn(failing_path, paths)
+
+        ctrl.max_candidates = 1
+        ctrl.load_aware_ranking = False
+        result = ctrl.find_paths("TSV1", register_candidates=False)
+        self.assertEqual([candidate["linkIds"] for candidate in result["candidates"]], [passing_path])
+        ctrl.max_candidates = 3
+        ctrl.load_aware_ranking = True
+
+        ctrl.graph.links["L03A"].params.bandwidth_bps = 90_000_000
+        result = ctrl.find_paths("TSV1", register_candidates=False)
+        paths = [candidate["linkIds"] for candidate in result["candidates"]]
+        self.assertNotIn(passing_path, paths)
+        self.assertEqual(paths[0], ["L13A", "L13B"])
+
+        ctrl.graph.links["L03A"].params.bandwidth_bps = 100_000_000
+        ctrl.rx_degraded_paths.clear()
+        ordinary_path = ctrl.find_paths("TSV1")["candidates"][0]["linkIds"]
+        self.assertEqual(ordinary_path, failing_path)
+
+    def test_rx_evidence_distinguishes_shared_bottleneck_by_direction(self) -> None:
+        params = LinkParams(1, 1, 100_000_000, 0, 0)
+        links = {
+            lid: Link(lid, "fiber", src, dst, params.clone())
+            for lid, src, dst in (
+                ("IN", "U1", "G1"), ("CORE", "G1", "G2"), ("OUT", "G2", "U2"),
+                ("REV_IN", "U1", "G2"), ("REV_OUT", "G1", "U2"),
+            )
+        }
+        services = {
+            "TSV1": _make_service("TSV1", "U1", "U2", 10_000_000, priority=8),
+            "LOW": _make_service("LOW", "G1", "G2", 81_000_000, priority=1),
+            "HIGH": _make_service("HIGH", "G2", "G1", 10_000_000, priority=9),
+        }
+        ctrl = CapacityController(
+            NetworkGraph("rx_directional", {}, _mini_nodes(), links), services,
+            capacity_mode=CAPACITY_MODE_DIRECTIONAL,
+        )
+        forward_links, forward_nodes = ("IN", "CORE", "OUT"), ("U1", "G1", "G2", "U2")
+        ctrl.active_paths["TSV1"] = forward_links
+        ctrl.active_nodes["TSV1"] = forward_nodes
+        ctrl.ledger.reserve_observed_path(services["TSV1"], forward_links, forward_nodes)
+        ctrl.ledger.reserve_observed_path(services["LOW"], ("CORE",), ("G1", "G2"))
+        ctrl.ledger.reserve_observed_path(services["HIGH"], ("CORE",), ("G2", "G1"))
+
+        forward = ctrl.candidate_rx_evidence("TSV1", forward_links, forward_nodes)
+        reverse = ctrl.candidate_rx_evidence("TSV1", ("REV_IN", "CORE", "REV_OUT"), ("U1", "G2", "G1", "U2"))
+        self.assertEqual(forward["sharedCurrentBottlenecks"], [
+            {"linkId": "CORE", "direction": "G1->G2", "remainingMarginBps": 9_000_000},
+        ])
+        self.assertEqual(forward["peakHigherPriorityReservedBps"], 0)
+        self.assertEqual(reverse["sharedCurrentBottlenecks"], [])
+        self.assertIn(
+            {"linkId": "CORE", "direction": "G2->G1", "remainingMarginBps": 80_000_000},
+            reverse["remainingMargins"],
+        )
+        self.assertEqual(reverse["remainingMarginBps"], 80_000_000)
+        self.assertEqual(reverse["peakHigherPriorityReservedBps"], 10_000_000)
 
     def test_rx_blacklist_excludes_parallel_and_history_before_ranking_for_wide_paths(self) -> None:
         svc = _make_service("TSV1", "U1", "U2", 50_000, priority=8, category="test")

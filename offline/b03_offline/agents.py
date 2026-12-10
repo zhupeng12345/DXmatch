@@ -28,6 +28,7 @@ from typing import Any, Protocol, Sequence
 
 from .capacity import CapacityController, service_priority_key
 from .data_loader import ScriptEvent, Service
+from .path_search import SEARCH_STATUS_NO_PATH
 from .qos import evaluate_path
 
 
@@ -103,7 +104,8 @@ SYSTEM_PROMPT = (
     "2. 若 endpointOffline=true（源或宿端点离线），严禁调用 find_paths，直接调用 defer_service；\n"
     "3. 其余情况（旧路失效、新接入或待恢复），先调用 find_paths(service_id)；"
     "拿到返回结果后，若 searchStatus='FOUND'，取 candidates[0] 的真实 candidateId 调用 apply_path（request_id 简短即可，如 req-1）；"
-    "若遇到 stale_candidate，重新调用 find_paths 刷新候选再提交；若返回 NO_PATH 或 SEARCH_LIMITED，调用 defer_service。\n"
+    "若遇到 stale_candidate，重新调用 find_paths 刷新候选再提交；"
+    "若返回 NO_PATH、SEARCH_LIMITED 或 NO_IMPROVEMENT，调用 defer_service，并在原因中保留搜索状态。\n"
     "4. 禁止编造 candidateId。每条业务必须成功调用 apply_path、keep_path 或 defer_service 才算处理完毕。"
     "不得用文字代替工具。全部处置完成后用一句话总结。"
 )
@@ -845,20 +847,20 @@ class MockLLMBackend(OpenAICompatibleLLMBackend):
         wo = json.loads(wo_json_str)
 
         done_sids: set[str] = set()
-        found_cands: dict[str, list[dict[str, Any]]] = {}
+        searches: dict[str, dict[str, Any]] = {}
         stale_tested: set[str] = set()
         for m in messages[2:]:
             if m.get("role") == "tool":
                 tname = m.get("name")
                 res = json.loads(m.get("content", "{}"))
                 if tname == "find_paths" and res.get("ok"):
-                    found_cands[res["serviceId"]] = res.get("candidates") or []
+                    searches[res["serviceId"]] = res
                 elif tname in {"apply_path", "keep_path", "defer_service"}:
                     if res.get("accepted"):
                         done_sids.add(res["serviceId"])
                     elif res.get("error") == "stale_candidate":
                         stale_tested.add(res["serviceId"])
-                        found_cands.pop(res["serviceId"], None)
+                        searches.pop(res["serviceId"], None)
 
         for item in wo["affectedServices"]:
             sid = item["serviceId"]
@@ -868,9 +870,10 @@ class MockLLMBackend(OpenAICompatibleLLMBackend):
                 return self._mk_tool_resp("defer_service", {"service_id": sid, "reason": "endpoint_offline"})
             if item["currentPathValid"]:
                 return self._mk_tool_resp("keep_path", {"service_id": sid, "reason": "current_path_valid"})
-            if sid not in found_cands:
+            if sid not in searches:
                 return self._mk_tool_resp("find_paths", {"service_id": sid})
-            cands = found_cands[sid]
+            search = searches[sid]
+            cands = search.get("candidates")
             if cands:
                 cid = cands[0]["candidateId"]
                 return self._mk_tool_resp(
@@ -881,7 +884,7 @@ class MockLLMBackend(OpenAICompatibleLLMBackend):
                         "request_id": f"mockllm-{wo['workOrderId']}-{sid}-{len(messages)}",
                     },
                 )
-            return self._mk_tool_resp("defer_service", {"service_id": sid, "reason": "no_feasible_path"})
+            return self._mk_tool_resp("defer_service", {"service_id": sid, "reason": search["searchStatus"]})
 
         return {
             "choices": [{"message": {"role": "assistant", "content": "全部受影响业务已按规则与约束处置完毕。"}}],
@@ -1013,7 +1016,9 @@ class ResCtlAgent:
         controller: CapacityController,
     ) -> dict[str, Any]:
         runtime = AgentToolRuntime(controller, retain_observed_paths=self.retain_observed_paths)
-        backend_stats = self.backend.run(work_order, runtime)
+        backend_stats = self._defer_verified_no_path(work_order, runtime)
+        if backend_stats is None:
+            backend_stats = self.backend.run(work_order, runtime)
         return {
             "workOrder": work_order.to_dict(),
             "backendStats": backend_stats,
@@ -1022,4 +1027,32 @@ class ResCtlAgent:
             "toolCallCount": len(runtime.call_log),
             "illegalAttempts": runtime.illegal_attempts,
             "executedIllegalMutations": runtime.executed_illegal_mutations,
+        }
+
+    def _defer_verified_no_path(
+        self, work_order: A2AWorkOrder, runtime: AgentToolRuntime,
+    ) -> dict[str, Any] | None:
+        # A decision earlier in a multi-service order can free capacity for the next service.
+        if (not self.retain_observed_paths or len(work_order.affected_services) != 1
+                or work_order.state_version != runtime.controller.state_version):
+            return None
+        item, = work_order.affected_services
+        assessment = item.get("teammateRouteAssessment", {})
+        if (assessment.get("snapshotVersion", work_order.state_version) != work_order.state_version
+                or assessment.get("capacitySearch", {}).get("status") != SEARCH_STATUS_NO_PATH):
+            return None
+        started = time.perf_counter()
+        sid = item["serviceId"]
+        preview = runtime.controller.find_paths(sid, register_candidates=False)
+        if preview.get("searchStatus") != SEARCH_STATUS_NO_PATH:
+            return None
+        runtime.execute_tool("defer_service", {"service_id": sid, "reason": preview["failureReason"]})
+        return {
+            "backend": "verified_no_path",
+            "model": self.backend.model_label,
+            "llmCalls": 0,
+            "promptTokens": 0,
+            "completionTokens": 0,
+            "totalTokens": 0,
+            "elapsedMs": round((time.perf_counter() - started) * 1000.0, 3),
         }

@@ -68,6 +68,15 @@ class RemoteOpsAgent(OpsAgent):
             "new": sorted(newly_added_ids or ()),
             **{field: getattr(controller, field) for field in SEARCH_CONFIG_FIELDS},
         }
+        path_reviews = {
+            sid: [
+                {"linkIds": path, "evidence": evidence}
+                for path, evidence in controller.rx_path_reviews[sid].items()
+            ]
+            for sid in target_service_ids if controller.rx_path_reviews.get(sid)
+        }
+        if path_reviews:
+            body["rx_path_reviews"] = path_reviews
         request = urllib.request.Request(
             self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
         )
@@ -159,6 +168,13 @@ def diagnose_snapshot(body, ops_agent=None):
     ctrl.rx_degraded_paths = {
         sid: tuple(path) for sid, path in body.get("rx_degraded_paths", {}).items()
     }
+    path_reviews = body.get("rx_path_reviews", {})
+    if not isinstance(path_reviews, dict):
+        raise ValueError("Invalid RX path reviews")
+    ctrl.rx_path_reviews = {
+        sid: {tuple(row["linkIds"]): row["evidence"] for row in path_reviews[sid]}
+        for sid in body["targets"] if sid in path_reviews
+    }
     ctrl.state_version = body["state_version"]
     for sid, path in body["paths"].items():
         if path:
@@ -192,6 +208,7 @@ class OpsRequestHandler(BaseHTTPRequestHandler):
                 ],
                 "optionalSnapshotFields": [
                     *SEARCH_CONFIG_FIELDS, "search_options", "failed_paths", "failed_node_sequences", "rx_degraded_paths",
+                    "rx_path_reviews",
                 ],
                 "response": "A2AWorkOrder",
                 "extensionField": "affected_services[].teammateRouteAssessment",

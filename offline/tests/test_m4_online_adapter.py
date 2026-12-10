@@ -620,6 +620,127 @@ class TestM4OnlineAdapter(unittest.TestCase):
         client.set_service_path.return_value = {"result": "accepted"}
         return client
 
+    def _queued_services_client(self) -> Mock:
+        client = self._multi_service_client()
+        services = {
+            service["serviceId"]: {
+                **service, "path": {"segments": [{"id": f"L{index}", "type": "link"}]},
+            }
+            for index, service in enumerate(client.get_services.return_value, 1)
+        }
+        client.get_service_detail.side_effect = lambda sid, **_: services[sid]
+        client.get_links.return_value = [
+            {"linkId": f"L{index}", "srcNodeId": "N1", "dstNodeId": "N2", "status": "down",
+             "params": {"bandwidthBps": 10}}
+            for index in range(1, 4)
+        ]
+        return client
+
+    def test_work_queue_uses_remaining_server_window_and_ignores_routine_notices(self) -> None:
+        client = self._queued_services_client()
+        server_us = 1_000_000_000
+        client.poll_events.return_value = {
+            "pollServerTsUs": server_us,
+            "events": [
+                {"eventId": "missed", "type": "link_state_changed", "tsUs": server_us - 65_000_000,
+                 "payload": {"linkId": "L1"}},
+                {"eventId": "urgent", "type": "link_state_changed", "tsUs": server_us - 40_000_000,
+                 "payload": {"linkId": "L1"}},
+                {"eventId": "open", "type": "link_state_changed", "tsUs": server_us - 8_000_000,
+                 "payload": {"linkId": "L3"}},
+                {"eventId": "staged", "type": "link_state_changed", "tsUs": server_us - 5_000_000,
+                 "effectiveTsUs": server_us + 20_000_000, "payload": {"linkId": "L2"}},
+                {"eventId": "routine", "type": "service_state_changed", "tsUs": server_us - 2_000_000,
+                 "payload": {"serviceId": "TSV0002", "status": "running"}},
+            ],
+        }
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            max_work_orders_per_tick=1, prioritize_topology_events=True,
+        ))
+        with (
+            patch("b03_offline.online_adapter.time.monotonic_ns", return_value=100_000_000_000) as clock,
+            patch("b03_offline.online_adapter.time.time_ns", return_value=1_700_000_000_000_000_000),
+        ):
+            def finish_snapshot(**_):
+                clock.return_value = 112_000_000_000
+                return client.get_topology.return_value
+
+            client.get_topology.side_effect = finish_snapshot
+            record = runner.run_once(tick_idx=1)
+
+        self.assertEqual(record["targetServiceIds"], ["TSV0001", "TSV0003", "TSV0002"])
+        self.assertEqual(record["workOrders"][0]["serviceIds"], ["TSV0001"])
+        self.assertEqual(record["queueWindows"], {
+            "TSV0001": {"status": "OPEN", "eventId": "urgent", "remainingUs": 8_000_000},
+            "TSV0003": {"status": "OPEN", "eventId": "open", "remainingUs": 40_000_000},
+            "TSV0002": {"status": "STAGED", "eventId": "staged", "remainingUs": 68_000_000},
+        })
+
+    def test_work_queue_ages_pending_low_priority_service_without_using_tick_count(self) -> None:
+        client = self._queued_services_client()
+        client.get_services.return_value = client.get_services.return_value[:2]
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend(), config=OnlineRunnerConfig(
+            max_work_orders_per_tick=1, prioritize_topology_events=True,
+        ))
+        with patch("b03_offline.online_adapter.time.monotonic_ns", return_value=10_000_000_000) as clock:
+            first = runner.run_once(tick_idx=1)
+            self.assertEqual(first["workOrders"][0]["serviceIds"], ["TSV0002"])
+            self.assertEqual(first["queueWindows"]["TSV0001"], {"status": "UNRELATED"})
+
+            server_us = 1_000_000_000
+            client.poll_events.return_value = {
+                "pollServerTsUs": server_us,
+                "events": [
+                    {"eventId": "urgent-high", "type": "link_state_changed", "tsUs": server_us - 55_000_000,
+                     "payload": {"linkId": "L2"}},
+                    {"eventId": "old-low", "type": "link_state_changed", "tsUs": server_us - 60_000_000,
+                     "payload": {"linkId": "L1"}},
+                ],
+            }
+            clock.return_value = 70_000_000_000
+            aged = runner.run_once(tick_idx=2)
+
+        self.assertEqual(aged["targetServiceIds"], ["TSV0001", "TSV0002"])
+        self.assertEqual(aged["workOrders"][0]["serviceIds"], ["TSV0001"])
+        self.assertEqual(aged["queueWindows"]["TSV0001"], {
+            "status": "MISSED", "eventId": "old-low", "remainingUs": 0,
+        })
+        self.assertEqual(aged["queueWindows"]["TSV0002"]["status"], "OPEN")
+
+    def test_rx_review_uses_server_readback_time_when_effective_time_is_unknown(self) -> None:
+        client = self._multi_service_client()
+        client.get_services.return_value = client.get_services.return_value[:1]
+        client.set_service_path.side_effect = SimulatorAPIError("submit transport timeout")
+        http_client = OfficialSimulatorClient(base_url="http://127.0.0.1:10100")
+        client.get_service_path.side_effect = http_client.get_service_path
+        readback = {"data": {"segments": [{"type": "link", "id": "L1"}]}, "tsUs": 5_000_000}
+        runner = OnlineClosedLoopRunner(client, RuleDecisionBackend())
+        with (
+            patch.object(http_client, "_request", return_value=readback),
+            patch("b03_offline.online_adapter.time.monotonic", return_value=10.0) as clock,
+        ):
+            submission, = runner.run_once(tick_idx=1)["submissions"]
+            self.assertEqual(submission["result"], "transport_uncertain")
+            self.assertEqual(submission["confirmation"]["status"], "confirmed")
+            self.assertEqual(submission["confirmation"]["readbackTsUs"], 5_000_000)
+
+            sid = submission["serviceId"]
+            runner.service_actuals[sid] = {"avgDelayMs": 0, "jitterMs": 0, "packetLossRate": 0, "effBwBps": 2}
+            runner._service_detail_ts[sid] = 5_999_999
+            clock.return_value = 12
+            runner._review_confirmed_rx(runner.controller)
+            self.assertEqual(submission["rxReview"]["status"], "AWAITING_FRESH_RX")
+
+            runner._service_detail_ts[sid] = 6_000_000
+            clock.return_value = 22
+            runner._review_confirmed_rx(runner.controller)
+            review = submission["rxReview"]
+            self.assertEqual(review["status"], "RX_SAMPLE_MEETS_THRESHOLDS")
+            self.assertIsNone(review["effectiveTsUs"])
+            self.assertEqual(review["windowAnchorTsUs"], 5_000_000)
+            self.assertEqual(review["windowAnchorSource"], "path_readback")
+        client.set_service_path.assert_called_once()
+
     def test_chunked_work_order_dispatch(self) -> None:
         for size, expected_chunks in (
             (1, [["TSV0002"], ["TSV0003"], ["TSV0001"]]),
@@ -718,6 +839,7 @@ class TestM4OnlineAdapter(unittest.TestCase):
             record = runner.run_once(tick_idx=2)
             self.assertEqual(record["eventsCount"], 1)
             self.assertEqual(get_detail.call_count, 2)
+            submission, = record["submissions"]
             clock.return_value = 4.0
             record = runner.run_once(tick_idx=3)
             self.assertFalse(record["acted"])
@@ -727,7 +849,8 @@ class TestM4OnlineAdapter(unittest.TestCase):
             state.actual_metrics = {"effBwBps": 0}
             record = runner.run_once(tick_idx=4)
             self.assertEqual(get_detail.call_count, 3)
-            self.assertEqual(record["targetServiceIds"], [state.svc.service_id])
+            self.assertFalse(record["acted"])
+            self.assertEqual(submission["rxReview"]["status"], "AWAITING_FRESH_RX")
 
     def test_work_order_contains_only_recent_relevant_events(self) -> None:
         client = self._multi_service_client()
@@ -1249,13 +1372,32 @@ class TestM4OnlineAdapter(unittest.TestCase):
                 {"events": [{"type": "service_state_changed", "payload": {"serviceId": "BG0001"}}]},
             ]
             runner._snapshot_required = True
+            before_path_change = client.get_service_detail.call_count
             runner.run_once(tick_idx=4)
-            self.assertEqual(client.get_service_detail.call_count, 8)
+            # 路径变更通知可能改变同端点业务的容量占用，刷新发出通知的业务及其同端点业务。
+            self.assertCountEqual(
+                [entry.args[0] for entry in client.get_service_detail.call_args_list[before_path_change:]],
+                ["TSV0010", "BG0001", "BGV0002"],
+            )
+            before_status_notice = client.get_service_detail.call_count
             runner.run_once(tick_idx=5)
-            self.assertEqual(client.get_service_detail.call_count, 10)
+            # 单纯状态通知且路径未变，无需再次刷新同端点业务。
+            self.assertEqual(
+                [entry.args[0] for entry in client.get_service_detail.call_args_list[before_status_notice:]],
+                ["BG0001"],
+            )
 
     def test_daemon_drains_startup_pages_and_polls_during_snapshot_and_decision(self) -> None:
         client = self._multi_service_client()
+        background = {
+            **client.get_services.return_value[0],
+            "serviceId": "BGV0001", "category": "background", "status": "running",
+        }
+        client.get_services.return_value.append(background)
+        read_service = client.get_service_detail.side_effect
+        client.get_service_detail.side_effect = lambda sid, **kw: (
+            background if sid == background["serviceId"] else read_service(sid, **kw)
+        )
         client.base_url = "http://simulator.test"
         client.api_call_count = client.retry_count = client.rate_limit_hits = 0
         snapshot_started, event_during_snapshot = threading.Event(), threading.Event()
@@ -1271,10 +1413,16 @@ class TestM4OnlineAdapter(unittest.TestCase):
                 return {"events": rows, "nextSinceTsUs": rows[-1]["tsUs"]}
             if since_ts_us == 269 and snapshot_started.is_set():
                 event_during_snapshot.set()
-                return {"events": [{"eventId": "during-snapshot", "tsUs": 270}]}
+                return {"events": [{
+                    "eventId": "during-snapshot", "tsUs": 270, "type": "service_state_changed",
+                    "payload": {"serviceId": "BGV0001", "status": "running", "pathChanged": False},
+                }]}
             if since_ts_us == 270 and decision_started.is_set():
                 event_during_decision.set()
-                return {"events": [{"eventId": "during-decision", "tsUs": 271}]}
+                return {"events": [{
+                    "eventId": "during-decision", "tsUs": 271, "type": "service_state_changed",
+                    "payload": {"serviceId": "BGV0001", "status": "running", "pathChanged": False},
+                }]}
             return {"events": []}
 
         def topology(**_):

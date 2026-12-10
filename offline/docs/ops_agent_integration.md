@@ -42,6 +42,7 @@ The Compose service name is `ops-agent` and its internal port is `8080`. The Res
 | `max_hops` | 16 |
 | `transit_node_types` | `["ground", "air"]`. An empty list allows any transit node type. |
 | `exclude_current_path` | `false` |
+| `rx_path_reviews` | Empty history. Services in `targets` may carry recent observations keyed by service ID, using rows with `linkIds` and `evidence`. |
 
 The response keeps the existing `A2AWorkOrder` top-level snake-case fields. Each `affected_services` item keeps the existing ResCtl fields and adds this object.
 
@@ -67,6 +68,16 @@ The response keeps the existing `A2AWorkOrder` top-level snake-case fields. Each
 `individualQosSearch` only checks topology and the service's five QoS limits. Each route also carries `pathPolicyEligible`, `capacityFeasible`, and `capacityShortfalls`. `capacitySearch` uses the live shared ledger, configured headroom, transit-node policy, current-path exclusion, and the same search budget used by ResCtl.
 
 The runtime extension is compact for the model's 4096-token context. It returns up to two alternative link sequences with summary QoS metrics and capacity-shortfall details. Full topology and service state already travel in the request snapshot.
+
+For confirmed paths, `currentPathRx` and each verified candidate's `rxEvidence` expose recent same-path RX observations when available. The runner shares observations from the last 120 seconds for up to four paths per active service. Candidate evidence includes the directional bandwidth margins and any bottlenecks shared with the current route. ResCtl uses the evidence to order eligible candidates while applying the same QoS and capacity checks. Route confirmation and RX recovery are tracked separately under the submission's `requestId`. Automatic follow-up requires the online RX trigger (`B03_RX_TRIGGER=1` in the container) and repeated complete windows.
+
+## Snapshot refresh and latency
+
+The controller updates the topology and service list on each refresh. For a known local change it fetches details for affected paths, changed services, services sharing changed endpoint flows, and services due for RX sampling. Unchanged paths stay in the capacity ledger. Startup, structural changes, topology recovery and loss of event coverage trigger a full refresh.
+
+Among eligible services, work with an open 60-second event window is ordered by time remaining. Business priority and elapsed wait still apply, and work waiting at least 60 seconds gains oldest-first priority. Deadline estimates project the latest simulator poll timestamp using the client's monotonic elapsed time.
+
+`online_trace.jsonl` records event receipt timing, the snapshot duration and detail-read counts, open event windows, time spent in the queue, and Ops diagnosis and ResCtl decision durations. Submission records include the observed request round trip and path readback. Event-to-effective timing uses simulator timestamps when available. Client elapsed time uses a monotonic clock.
 
 ## Build and Package
 

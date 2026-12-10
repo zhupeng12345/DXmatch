@@ -129,8 +129,15 @@ class TeammateOpsAgent(OpsAgent):
         current_bottleneck = min((row["availableBps"] for row in current_slots.values()), default=None)
         failed_paths = controller.failed_paths.get(sid, set())
         failed_nodes = controller.failed_node_sequences.get(sid, set())
+        avoid_current_nodes = bool(controller.rx_degraded_paths.get(sid) or controller.needs_uhf_bypass(sid))
         capacity_result = controller.find_paths(sid, register_candidates=False, deadline=deadline)
-        verified = capacity_result["candidates"]
+        verified = [
+            {
+                **candidate,
+                "rxEvidence": controller.candidate_rx_evidence(sid, candidate["linkIds"], candidate["nodeIds"]),
+            }
+            for candidate in capacity_result["candidates"]
+        ]
         verified_links = {tuple(candidate["linkIds"]) for candidate in verified}
 
         individual_result = route_network.route(
@@ -153,7 +160,7 @@ class TeammateOpsAgent(OpsAgent):
                     controller.graph.nodes[node_id].node_type in transit_types for node_id in node_ids[1:-1]
                 ))
                 and not tried
-                and not (controller.rx_degraded_paths.get(sid) and same_nodes)
+                and not (avoid_current_nodes and same_nodes)
             )
             capacity_shortfalls = controller.ledger.check_path_capacity(
                 controller.graph, service, link_ids, node_ids
@@ -162,7 +169,9 @@ class TeammateOpsAgent(OpsAgent):
             metrics = route["metrics"]
             alternatives.append({
                 "links": list(link_ids),
+                "nodeIds": list(node_ids),
                 "nodeSequenceChanged": not same_nodes if current_nodes else None,
+                "sharedLinks": [slots[key]["linkId"] for key in current_slots if key in slots],
                 "matchesFailedPath": tried,
                 "resctlCandidate": link_ids in verified_links,
                 "sharedCurrentBottlenecks": [
@@ -194,6 +203,7 @@ class TeammateOpsAgent(OpsAgent):
             "engine": "teammate.qos_route",
             "snapshotVersion": controller.state_version,
             "currentPathNodes": list(current_nodes),
+            "currentPathRx": controller.rx_path_reviews.get(sid, {}).get(active_path or ()),
             "failedPaths": [list(path) for path in sorted(failed_paths)[:self.route_count]],
             "failedNodeSequences": [list(nodes) for nodes in sorted(failed_nodes)[:self.route_count]],
             "currentPathBlockers": {

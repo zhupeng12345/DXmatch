@@ -19,13 +19,14 @@ from .data_loader import Service
 from .graph import NetworkGraph
 from .path_search import (
     NARROW_LINK_BPS,
+    CandidatePath,
     SEARCH_STATUS_FOUND,
     SEARCH_STATUS_LIMITED,
+    SEARCH_STATUS_NO_IMPROVEMENT,
     SEARCH_STATUS_NO_PATH,
-    SearchResult,
     search_feasible_paths,
 )
-from .qos import evaluate_path
+from .qos import PathEvaluation, evaluate_path
 
 CAPACITY_MODE_UNDIRECTED = "undirected_shared"
 CAPACITY_MODE_DIRECTIONAL = "directional"
@@ -34,6 +35,8 @@ VALID_CAPACITY_MODES = {CAPACITY_MODE_UNDIRECTED, CAPACITY_MODE_DIRECTIONAL}
 PRIORITY_POLICY_ONLY = "priority_only"
 PRIORITY_POLICY_TEST_FIRST = "test_first"
 VALID_PRIORITY_POLICIES = {PRIORITY_POLICY_ONLY, PRIORITY_POLICY_TEST_FIRST}
+
+_RX_REVIEW_RANK = {"RX_SAMPLE_MEETS_THRESHOLDS": 0, "RX_STILL_DEGRADED": 2}
 
 SlotKey = tuple[str, str, str]  # (linkId, fromNode, toNode) 或 undirected 时 (linkId, "*", "*")
 
@@ -90,9 +93,19 @@ class CapacityLedger:
             return sum(bucket.values())
         return sum(bw for sid, bw in bucket.items() if sid != exclude_service_id)
 
-    def reservation_signature(self) -> tuple:
+    def reserved_for_services(self, slot: SlotKey, service_ids: set[str]) -> int:
+        return sum(bps for sid, bps in self._slot_reservations.get(slot, {}).items() if sid in service_ids)
+
+    def reservation_signature(self, *, exclude_service_id: str | None = None) -> tuple:
         """Stable capacity input for comparing observed snapshots."""
-        return tuple(sorted((slot, tuple(sorted(used.items()))) for slot, used in self._slot_reservations.items()))
+        if exclude_service_id is None:
+            return tuple(sorted((slot, tuple(sorted(used.items()))) for slot, used in self._slot_reservations.items()))
+        reservations = []
+        for slot, used in self._slot_reservations.items():
+            remaining = tuple(sorted((sid, bw) for sid, bw in used.items() if sid != exclude_service_id))
+            if remaining:
+                reservations.append((slot, remaining))
+        return tuple(sorted(reservations))
 
     def available_bandwidth(
         self,
@@ -405,6 +418,7 @@ class CapacityController:
         self.active_paths: dict[str, tuple[str, ...] | None] = {sid: None for sid in self.services}
         self.active_nodes: dict[str, tuple[str, ...]] = {sid: () for sid in self.services}
         self.rx_degraded_paths: dict[str, tuple[str, ...]] = {}
+        self.rx_path_reviews: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
         self.failed_paths: dict[str, set[tuple[str, ...]]] = {}
         self.failed_node_sequences: dict[str, set[tuple[str, ...]]] = {}
         self.state_version: int = 1
@@ -468,6 +482,68 @@ class CapacityController:
             sum_util += util
         return overloaded, max_util, non_shared_max_util, max_duplex_util, sum_util
 
+    def needs_uhf_bypass(self, service_id: str) -> bool:
+        """A parallel link with the same nodes can retain the narrow forwarding hop."""
+        required_bps = self.services[service_id].requirement.bandwidth_bps
+        return self.exclude_current_path and any(
+            link is not None and link.link_type.lower() == "uhf" and link.params.bandwidth_bps < required_bps
+            for link in (self.graph.links.get(lid) for lid in self.active_paths.get(service_id) or ())
+        )
+
+    def _path_remaining_margins(
+        self, service_id: str, link_ids: Sequence[str], node_ids: Sequence[str],
+    ) -> dict[SlotKey, int]:
+        demand = self.services[service_id].requirement.bandwidth_bps
+        return {
+            make_slot_key(lid, source, dest, self.capacity_mode):
+                self.ledger.available_bandwidth(
+                    self.graph, lid, source, dest, exclude_service_id=service_id,
+                ) - demand
+            for lid, source, dest in path_directed_hops(link_ids, node_ids)
+        }
+
+    def candidate_rx_evidence(
+        self, service_id: str, link_ids: Sequence[str], node_ids: Sequence[str],
+    ) -> dict[str, Any]:
+        """Describe congestion and recent RX outcomes for a verified candidate."""
+        margins = self._path_remaining_margins(service_id, link_ids, node_ids)
+        current_links = self.active_paths.get(service_id) or ()
+        current_nodes = self.active_nodes.get(service_id, ())
+        current_margins = (
+            self._path_remaining_margins(service_id, current_links, current_nodes)
+            if current_links and len(current_nodes) == len(current_links) + 1
+            and all(lid in self.graph.links for lid in current_links)
+            else {}
+        )
+        tightest = min(current_margins.values(), default=None)
+        margin_rows = {
+            slot: {
+                "linkId": slot[0],
+                "direction": f"{slot[1]}->{slot[2]}" if self.capacity_mode == CAPACITY_MODE_DIRECTIONAL else "both",
+                "remainingMarginBps": margin,
+            }
+            for slot, margin in margins.items()
+        }
+        priority = service_priority_key(self.services[service_id], self.priority_policy)[:2]
+        higher_priority_ids = {
+            sid for sid, service in self.services.items()
+            if service_priority_key(service, self.priority_policy)[:2] < priority
+        }
+        review = self.rx_path_reviews.get(service_id, {}).get(tuple(link_ids))
+        return {
+            "remainingMarginBps": min(margins.values(), default=None),
+            "remainingMargins": list(margin_rows.values()),
+            "sharedCurrentBottlenecks": [
+                margin_rows[slot] for slot, margin in current_margins.items()
+                if margin == tightest and slot in margin_rows
+            ],
+            "samePathRx": review,
+            "peakHigherPriorityReservedBps": max(
+                (self.ledger.reserved_for_services(slot, higher_priority_ids) for slot in margins),
+                default=0,
+            ),
+        }
+
     def find_paths(
         self, service_id: str, *, register_candidates: bool = True, deadline: float | None = None,
     ) -> dict[str, Any]:
@@ -511,8 +587,16 @@ class CapacityController:
                 excluded_nodes.add(cur_nodes)
         if self.exclude_current_path and cur_links:
             excluded_paths.add(cur_links)
+            if cur_nodes and self.needs_uhf_bypass(service_id):
+                excluded_nodes.add(cur_nodes)
 
-        search_k = max(self.max_candidates * 4, 12) if (self.load_aware_ranking or self.allow_shared_bottleneck_relief) else self.max_candidates
+        use_rx_evidence = bool(degraded_path) and any(
+            review.get("status") in _RX_REVIEW_RANK
+            for review in self.rx_path_reviews.get(service_id, {}).values()
+        )
+        search_k = self.max_candidates
+        if self.load_aware_ranking or self.allow_shared_bottleneck_relief or use_rx_evidence:
+            search_k = max(self.max_candidates * 4, 12)
         search_options = dict(
             max_candidates=search_k,
             max_expansions=self.max_expansions,
@@ -524,17 +608,26 @@ class CapacityController:
             unique_node_sequences=bool(degraded_path),
             deadline=deadline,
         )
-        search_res: SearchResult = search_feasible_paths(
-            self.graph, svc, available_bw_fn=avail_fn, **search_options,
-        )
-
         cur_slots = set(self._path_slots(cur_links, cur_nodes)) if (cur_links and cur_nodes) else set()
-        cur_stats = (
+        current_overloads, current_peak, *_ = (
             self._path_load_stats(service_id, cur_links, cur_nodes)
             if (cur_links and cur_nodes)
             else (0, 0.0, 0.0, 0.0, 0.0)
         )
-        selected_candidates = list(search_res.candidates)
+        filter_rx_congestion = (
+            self.load_aware_ranking and self.allow_shared_bottleneck_relief and degraded_path
+            and current_eval_obj is not None and current_eval_obj.passed
+            and current_overloads == 0 and current_peak >= 0.90
+        )
+
+        def reduces_peak(evaluation: PathEvaluation) -> bool:
+            _, peak, *_ = self._path_load_stats(service_id, evaluation.link_ids, evaluation.node_ids)
+            return peak < current_peak - 0.02
+
+        search_res = search_feasible_paths(
+            self.graph, svc, available_bw_fn=avail_fn,
+            candidate_filter=reduces_peak if filter_rx_congestion else None, **search_options,
+        )
         used_delta_relief = False
 
         # 若严格零超载无解，且启用了“必经接入瓶颈增量减压”，允许复用当前已占必经槽位（增量 Δ=0），
@@ -544,7 +637,7 @@ class CapacityController:
             and search_res.status in {SEARCH_STATUS_NO_PATH, SEARCH_STATUS_LIMITED}
             and not search_res.deadline_exhausted
             and cur_slots
-            and cur_stats[0] >= 1
+            and current_overloads >= 1
         ):
             needed_bw = svc.requirement.bandwidth_bps
 
@@ -555,103 +648,56 @@ class CapacityController:
                     return max(strict_avail, needed_bw)
                 return strict_avail
 
-            relief_res = search_feasible_paths(
-                self.graph, svc, available_bw_fn=_delta_avail_fn, **search_options,
-            )
-            if relief_res.status == SEARCH_STATUS_FOUND:
-                improved = []
-                for cand in relief_res.candidates:
-                    ev_c = cand.evaluation
-                    c_over, _, c_ns_max, c_dup, c_sum = self._path_load_stats(
-                        service_id, ev_c.link_ids, ev_c.node_ids, shared_slots=cur_slots
-                    )
-                    narrow_links = self._narrow_link_count(ev_c.link_ids) if self.load_aware_ranking else 0
-                    # 必须严格减少超载槽位数，且所有新引入槽位（非共用）绝不超载（<= 1.0）
-                    if c_over < cur_stats[0] and c_ns_max <= 1.0 + 1e-9:
-                        improved.append((narrow_links, c_over, round(c_ns_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
-                if improved:
-                    improved.sort(
-                        key=lambda x: (
-                            x[0],
-                            x[1],
-                            x[2],
-                            x[3],
-                            x[4],
-                            x[5].evaluation.metrics.delay_ms if x[5].evaluation.metrics else float("inf"),
-                            len(x[5].evaluation.link_ids),
-                            x[5].evaluation.link_ids,
-                        )
-                    )
-                    selected_candidates = [x[5] for x in improved[: self.max_candidates]]
-                    search_res = SearchResult(
-                        status=SEARCH_STATUS_FOUND,
-                        candidates=tuple(selected_candidates),
-                        expansions_used=relief_res.expansions_used,
-                        max_expansions=relief_res.max_expansions,
-                        max_candidates=self.max_candidates,
-                        max_hops=relief_res.max_hops,
-                        budget_exhausted=relief_res.budget_exhausted,
-                        hop_limit_hit=relief_res.hop_limit_hit,
-                        transit_node_types=relief_res.transit_node_types,
-                        failure_reason=None,
-                        deadline_exhausted=relief_res.deadline_exhausted,
-                    )
-                    used_delta_relief = True
-            if relief_res.deadline_exhausted and not used_delta_relief:
-                search_res = replace(
-                    relief_res, status=SEARCH_STATUS_LIMITED, candidates=(),
-                    failure_reason="SEARCH_LIMITED: 已达到算路时限",
+            def reduces_overload(evaluation: PathEvaluation) -> bool:
+                overloads, _, new_peak, *_ = self._path_load_stats(
+                    service_id, evaluation.link_ids, evaluation.node_ids, shared_slots=cur_slots,
                 )
+                return overloads < current_overloads and new_peak <= 1.0 + 1e-9
 
-        if not used_delta_relief and selected_candidates and self.load_aware_ranking:
-            ranked = []
-            for cand in selected_candidates:
-                ev_c = cand.evaluation
-                c_over, c_max, c_ns_max, c_dup, c_sum = self._path_load_stats(
-                    service_id, ev_c.link_ids, ev_c.node_ids, shared_slots=cur_slots if cur_slots else None
+            relief_res = search_feasible_paths(
+                self.graph, svc, available_bw_fn=_delta_avail_fn,
+                candidate_filter=reduces_overload, **search_options,
+            )
+            used_delta_relief = relief_res.status == SEARCH_STATUS_FOUND
+            if (
+                used_delta_relief or relief_res.status == SEARCH_STATUS_LIMITED
+                or (relief_res.status == SEARCH_STATUS_NO_IMPROVEMENT and search_res.status == SEARCH_STATUS_NO_PATH)
+            ):
+                search_res = relief_res
+
+        if search_res.status == SEARCH_STATUS_NO_IMPROVEMENT:
+            search_res = replace(
+                search_res, failure_reason="NO_CONGESTION_IMPROVEMENT: 可行候选均无法缓解当前拥塞",
+            )
+
+        def rank_by_load(candidate: CandidatePath) -> tuple:
+            evaluation = candidate.evaluation
+            overloads, peak, new_peak, duplex_peak, total = self._path_load_stats(
+                service_id, evaluation.link_ids, evaluation.node_ids, shared_slots=cur_slots or None,
+            )
+            narrow = self._narrow_link_count(evaluation.link_ids) if self.load_aware_ranking else 0
+            if use_rx_evidence:
+                evidence = self.candidate_rx_evidence(service_id, evaluation.link_ids, evaluation.node_ids)
+                review = evidence["samePathRx"] or {}
+                load_rank = (
+                    overloads,
+                    _RX_REVIEW_RANK.get(review.get("status"), 1),
+                    len(evidence["sharedCurrentBottlenecks"]),
+                    evidence["peakHigherPriorityReservedBps"],
+                    -(evidence["remainingMarginBps"] or 0),
+                    narrow,
+                    round(new_peak if used_delta_relief else peak, 4),
                 )
-                # 若仅因 RX 劣化触发且当前路径本身合法无超载，过滤掉“经过相同高拥塞瓶颈且无明显减压”的无效抖动换路
-                if (
-                    self.allow_shared_bottleneck_relief
-                    and degraded_path
-                    and current_eval_obj is not None
-                    and current_eval_obj.passed
-                    and cur_stats[0] == 0
-                    and cur_stats[1] >= 0.90
-                ):
-                    if c_max >= cur_stats[1] - 0.02:
-                        continue
-                narrow_links = self._narrow_link_count(ev_c.link_ids)
-                ranked.append((c_over, narrow_links, round(c_max, 4), round(c_dup, 4), round(c_sum, 4), cand))
-            if ranked:
-                ranked.sort(
-                    key=lambda x: (
-                        x[0],
-                        x[1],
-                        x[2],
-                        x[3],
-                        x[4],
-                        x[5].evaluation.metrics.delay_ms if x[5].evaluation.metrics else float("inf"),
-                        len(x[5].evaluation.link_ids),
-                        x[5].evaluation.link_ids,
-                    )
-                )
-                selected_candidates = [x[5] for x in ranked[: self.max_candidates]]
-            elif degraded_path and self.allow_shared_bottleneck_relief:
-                selected_candidates = []
-                if search_res.deadline_exhausted:
-                    search_res = replace(
-                        search_res, status=SEARCH_STATUS_LIMITED, candidates=(),
-                        failure_reason="SEARCH_LIMITED: 已达到算路时限",
-                    )
-                else:
-                    search_res = replace(
-                        search_res, status=SEARCH_STATUS_NO_PATH, candidates=(),
-                        max_candidates=self.max_candidates, budget_exhausted=False, hop_limit_hit=False,
-                        failure_reason="NO_CONGESTION_IMPROVEMENT: 候选路径均无法缓解当前必经拥塞瓶颈，避免无效切路",
-                    )
-        else:
-            selected_candidates = selected_candidates[: self.max_candidates]
+            else:
+                load_rank = (narrow, overloads, round(new_peak, 4)) if used_delta_relief else (overloads, narrow, round(peak, 4))
+            return (*load_rank, round(duplex_peak, 4), round(total, 4),
+                    evaluation.metrics.delay_ms if evaluation.metrics else float("inf"),
+                    len(evaluation.link_ids), evaluation.link_ids)
+
+        selected_candidates = (
+            sorted(search_res.candidates, key=rank_by_load)
+            if self.load_aware_ranking or used_delta_relief or use_rx_evidence else search_res.candidates
+        )[:self.max_candidates]
 
         if not register_candidates:
             return {
