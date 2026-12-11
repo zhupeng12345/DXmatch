@@ -1,0 +1,18 @@
+{
+  "versionId": "20261210-144341_p0-resctl-rx-61282c0_m-b44b546d_online",
+  "evaluationType": "official-online",
+  "primaryTaskId": "520ade13-7e70-48fa-89dc-82f43e23dc4e",
+  "primaryInstanceId": "20261210-180134",
+  "primarySuiteId": "sce20261031-conf01",
+  "primaryScenarioId": "sce05",
+  "primaryScriptId": "script-01",
+  "primaryObjectiveScore": "76.805617",
+  "primaryAiScore": "88.50",
+  "primaryFinalScore": "79.14",
+  "cases": [
+    {"suite":"sce20261031-conf01","scenario":"sce01","script":"script-01","taskId":"78447e35-f4c2-488f-9856-63c6f264d79c","objectiveScore":"80.64","aiScore":"88.50","finalScore":"82.21"},
+    {"suite":"sce20261031-conf01","scenario":"sce05","script":"script-01","taskId":"520ade13-7e70-48fa-89dc-82f43e23dc4e","objectiveScore":"76.81","aiScore":"88.50","finalScore":"79.14"},
+    {"suite":"sce20261031-conf01","scenario":"sce05","script":"script-02","taskId":"23674468-29bb-4b91-9847-e207b1f53b68","objectiveScore":"77.41","aiScore":"86.50","finalScore":"79.23"},
+    {"suite":"sce20261010-conf02","scenario":"sce01","script":"script-01","taskId":"35a8f825-51aa-415c-8b33-6f4c9914e1dd","objectiveScore":"80.81","aiScore":"87.50","finalScore":"82.15"}
+  ]
+}

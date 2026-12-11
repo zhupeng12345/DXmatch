@@ -1,0 +1,11 @@
+{
+  "runId": "local_20261210-032032_p0-resctl-rx-61282c0_m-b44b546d_run01",
+  "versionId": "20261210-032032_p0-resctl-rx-61282c0_m-b44b546d",
+  "suiteId": "sce20261031-conf01",
+  "scenarioId": "sce05",
+  "scriptId": "script-01",
+  "durationSec": 1800,
+  "evaluationType": "local-11010-reference",
+  "objectiveScore": "80.42767503449644569284278178",
+  "publishable": false
+}

@@ -1,0 +1,14 @@
+{
+  "versionId": "20261210-032032_p0-resctl-rx-61282c0_m-b44b546d",
+  "kind": "local-best-complete-version",
+  "gitCommit": "61282c0cd25c95365e9de84f40e8a9b444e55ed5",
+  "modelFile": "qwen2.5-0.5b-b03-sft-v2-q4_k_m.gguf",
+  "modelSha256": "b44b546ddcba039b36293e813c738e7c25812fc1241e844f6b538828ef25c9cc",
+  "suiteId": "sce20261031-conf01",
+  "scenarioId": "sce05",
+  "scriptId": "script-01",
+  "evaluationType": "local-11010-reference",
+  "objectiveScore": "80.42767503449644569284278178",
+  "publishable": false,
+  "evaluationRun": "local_20261210-032032_p0-resctl-rx-61282c0_m-b44b546d_run01"
+}

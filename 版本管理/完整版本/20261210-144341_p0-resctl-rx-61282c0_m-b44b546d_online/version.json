@@ -1,0 +1,18 @@
+{
+  "versionId": "20261210-144341_p0-resctl-rx-61282c0_m-b44b546d_online",
+  "kind": "official-online-submission",
+  "gitCommit": "61282c0cd25c95365e9de84f40e8a9b444e55ed5",
+  "modelFile": "qwen2.5-0.5b-b03-sft-v2-q4_k_m.gguf",
+  "modelSha256": "b44b546ddcba039b36293e813c738e7c25812fc1241e844f6b538828ef25c9cc",
+  "modelAlias": "CONTEST_LLM",
+  "packageSha256": "efac05a3c30e27338aab8e2adea531d731c8df4a4d10a0b572d4fe11065c80aa",
+  "suiteId": "sce20261031-conf01",
+  "scenarioId": "sce05",
+  "scriptId": "script-01",
+  "officialEvaluationStatus": "report_received_publishability_pending",
+  "officialObjectiveScore": "76.805617",
+  "officialAiScore": "88.50",
+  "officialFinalScore": "79.14",
+  "officialTaskId": "520ade13-7e70-48fa-89dc-82f43e23dc4e",
+  "officialInstanceId": "20261210-180134"
+}
